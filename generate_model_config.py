@@ -502,15 +502,19 @@ def _apply_leaves(config, values: dict, leaves: list) -> None:
         _set_at(config, keys, v)
 
 
-def _on_save(json_text, path, overwrite, root):
+def _on_save(json_text, path, overwrite):
     """Write the generated JSON to a path on the server (mirrors the CLI file-write loop).
 
     `json_text` is the output of `config.to_json_string()` (identical to what
     `config.to_json_file(path)` would write), so this is the canonical config
     file. The path is confined to the directory the server was started from so
     the UI can never write (or clobber) files elsewhere on the machine.
+    The root is computed server-side — it must never be sent to the client,
+    both to avoid leaking the server's working directory and so the
+    confinement check cannot be influenced by user input.
     """
     import gradio as gr
+    root = os.getcwd()
     path = (path or "").strip()
     if not path:
         raise gr.Error("Enter an output file path.")
@@ -651,7 +655,7 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                 ver_result = gr.Markdown()
 
         gen_save.click(_on_save,
-                       inputs=[gen_yaml, gen_save_path, gen_overwrite, gr.State(os.getcwd())],
+                       inputs=[gen_yaml, gen_save_path, gen_overwrite],
                        outputs=[gen_save_status])
         ver_button.click(_on_verify, inputs=[ver_class, ver_model, ver_path, ver_pasted],
                          outputs=[ver_result])
