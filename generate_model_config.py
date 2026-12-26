@@ -199,7 +199,7 @@ def main():
     )
     parser.add_argument(
         "-o", "--output",
-        help="Output file name.",
+        nargs="?", help="Output file name.",
         default=None
     )
     parser.add_argument(
