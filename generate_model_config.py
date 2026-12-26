@@ -214,7 +214,7 @@ def main():
     )
     parser.add_argument(
         "-v", "--verify",
-        nargs="?", const=True, default=None, metavar="CONFIG_FILE",
+        metavar="CONFIG_FILE",
         help="Verify the keys of an existing config file (YAML/JSON) against the source config, catching typos before training. Cannot be combined with -o or -w."
     )
 
@@ -242,10 +242,8 @@ def main():
     # --verify <file>: standalone key check for a hand-written config file.
     # It must not be combined with -o or -w (dumps/wizard build keys from the
     # source config, so there is nothing for a file check to add there).
+    # (Bare --verify with no path is rejected natively by argparse.)
     if args.verify is not None:
-        if args.verify is True:
-            print("Error: --verify needs a config file path to check (e.g. --verify model_configs/neon-360-1.yaml).")
-            sys.exit(1)
         if args.output or args.wizard:
             print("Error: --verify is a standalone check and cannot be combined with -o or -w.")
             sys.exit(1)
