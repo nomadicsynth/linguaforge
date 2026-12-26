@@ -365,7 +365,7 @@ def _on_save(yaml_text, path, overwrite):
         raise gr.Error("Generate the YAML first.")
     target = os.path.realpath(os.path.join(root, path))
     if not (target == root or target.startswith(root + os.sep)):
-        raise gr.Error(f"Path must stay inside {root}.")
+        raise gr.Error(f"Paths must be relative and inside the server's current working directory.")
     try:
         with open(target, "x") as f:
             f.write(yaml_text)
