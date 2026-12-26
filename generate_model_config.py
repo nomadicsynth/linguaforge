@@ -1,33 +1,36 @@
 #!/usr/bin/env python3
 """
-Generate default YAML config for transformers model config classes.
+Generate and edit transformers model configs.
 Usage:
-    python generate_model_config.py <ConfigClassName> [-o output.yaml]
-    python generate_model_config.py --from_model <HF model name or path> [-o output.yaml]
-    python generate_model_config.py <ConfigClassName> -w [-k]   # interactive wizard
-    python generate_model_config.py --from_model <HF model> --verify model_configs/neon-360-1.yaml
+    python generate_model_config.py <ConfigClassName> [-o output.json]
+    python generate_model_config.py --from_model <HF model name or path> [-o output.json]
+    python generate_model_config.py <ConfigClassName> -w   # interactive wizard
+    python generate_model_config.py --from_model <HF model> --verify model_configs/neon-360-1.json
     python generate_model_config.py --webui [ConfigClassName] [--from_model <HF model>] [--verify FILE]
-The second-to-last form checks a hand-written config file's keys against the source config
-(catches typos at authoring time; terminal-only — cannot be combined with -o or -w).
-The last form launches a Gradio web UI (Generate + Verify tabs); a config class and/or
---from_model, if given, is pre-loaded into the UI. --verify, if given, pre-fills the
-Verify tab. Cannot be combined with -o, -w or -k.
+Configs are loaded with AutoConfig.from_pretrained() (HF model name, a directory
+containing config.json, or a config file path) or instantiated directly from a
+config class, and written with the config object's own to_json_string()/
+to_json_file() (use_diff=True — the canonical config-file format, i.e. the
+class-default diff, which is what a config.json actually contains).
+The second-to-last form checks a hand-written JSON config file's keys and types
+against the source config (catches typos at authoring time; terminal-only —
+cannot be combined with -o or -w).
+The last form launches a Gradio web UI (Generate + Verify tabs); a config class
+and/or --from_model, if given, is pre-loaded into the UI. --verify, if given,
+pre-fills the Verify tab. Cannot be combined with -o or -w.
 """
 
 import argparse
+import dataclasses
 import inspect
+import json
 import os
-import re
 import sys
 import tempfile
 import typing
+from collections.abc import Mapping
 
-from transformers import MistralConfig
-
-import yaml
-
-from utils import validate_config_keys, type_hints_for, subconfig_class_for, _union_args
-
+# TODO: Remove this fallback. latest transformers versions are required anyway.
 try:
     # transformers' own docstring parser: always matches the format @auto_docstring generates
     from transformers.utils import parse_docstring
@@ -56,7 +59,7 @@ def get_param_docs(doc: str) -> dict[str, dict]:
 
 
 def coerce_scalar(raw: str):
-    """Parse wizard input as int or float where possible, else keep the raw string."""
+    """Parse wizard/webui input as int or float where possible, else keep the raw string."""
     raw = raw.strip()
     for cast in (int, float):
         try:
@@ -64,6 +67,16 @@ def coerce_scalar(raw: str):
         except ValueError:
             continue
     return raw
+
+
+def _union_args(hint):
+    """typing.get_args(hint) if `hint` is a union (typing.Union or PEP 604 `X | Y`), else None."""
+    import types as _types
+
+    origin = typing.get_origin(hint)
+    if origin is typing.Union or origin is _types.UnionType:
+        return typing.get_args(hint)
+    return None
 
 
 def format_type(hint) -> str:
@@ -95,6 +108,10 @@ def field_kind(value, hint) -> str:
     not a list). The hint only decides the shape of fields that are currently
     None, so a `list[str] | None` with no value still offers a list editor.
     """
+    from transformers import PreTrainedConfig
+
+    if isinstance(value, PreTrainedConfig):
+        return "nested"
     if isinstance(value, dict):
         return "nested"
     if isinstance(value, bool):  # bool before number: bool is a subclass of int
@@ -117,119 +134,252 @@ def field_kind(value, hint) -> str:
     return "text"
 
 
-def verify_dict(config, config_dict: dict, source: str = "overrides") -> str:
+def _resolve_config(class_name: str | None, from_model: str | None):
     """
-    Verify that every key in `config_dict` exists on the source config, so typos
-    in a hand-written config are caught at authoring time. Raises ValueError on
-    unknown keys; returns the success message on success.
+    Resolve a source config object, mirroring main()'s CLI logic:
+    --from_model (HF name, a dir with config.json, or a config file path) wins
+    over the config class name. Returns a live PreTrainedConfig.
+    Raises ValueError with a message suitable for the CLI or the webui.
     """
-    if not isinstance(config_dict, dict):
+    class_name = (class_name or "").strip()
+    from_model = (from_model or "").strip()
+    if from_model:
+        from transformers import AutoConfig
+        try:
+            return AutoConfig.from_pretrained(from_model)
+        except Exception as e:
+            raise ValueError(f"Could not load config for '{from_model}': {e}") from e
+    if not class_name:
+        raise ValueError("Provide a config class name or an HF model name/path.")
+    from pydoc import locate
+    config_class = locate(f"transformers.{class_name}")
+    if not config_class or not inspect.isclass(config_class):
+        raise ValueError(f"Config class '{class_name}' not found in transformers.")
+    return config_class()
+
+
+def _known_keys(config) -> set:
+    """Top-level keys the config class accepts: its to_dict() keys (fields + model_type)."""
+    return set(config.to_dict().keys())
+
+
+def _unknown_keys(config, config_dict: dict) -> list[str]:
+    """
+    Top-level keys in `config_dict` the config class doesn't accept (typos).
+    Nested dicts are checked against the corresponding sub-config when one
+    exists; free-form dict fields (e.g. rope_parameters) accept any sub-keys.
+    """
+    unknown = []
+    known = _known_keys(config)
+    for key, value in config_dict.items():
+        if key not in known:
+            unknown.append(key)
+            continue
+        if isinstance(value, dict):
+            sub = getattr(config, key, None)
+            if hasattr(sub, "to_dict"):  # sub-config: fixed field set
+                sub_known = _known_keys(sub)
+                unknown.extend(f"{key}.{k}" for k in value if k not in sub_known)
+    return unknown
+
+
+def _check_config_dict(config, config_dict: dict, source: str) -> str:
+    """
+    Verify a loaded config dict against the source config: unknown top-level
+    keys (and sub-config sub-keys) are typos, and constructing the class from
+    the dict enforces per-field types (transformers' strict dataclasses raise
+    on type mismatches). Returns a success message; raises ValueError otherwise.
+    """
+    if not isinstance(config_dict, Mapping):
         raise ValueError(
-            f"Config {source} must contain a mapping of keys to values, got {type(config_dict).__name__}"
+            f"Config {source} must contain a mapping of keys to values, "
+            f"got {type(config_dict).__name__}"
         )
-    validate_config_keys(config, config_dict, source=source)
+    unknown = _unknown_keys(config, config_dict)
+    if unknown:
+        raise ValueError(
+            f"Unknown config key(s) in {source}: {', '.join(unknown)}. "
+            f"Check the source config for valid keys."
+        )
+    try:
+        type(config)(**dict(config_dict))
+    except Exception as e:
+        raise ValueError(f"Invalid config value(s) in {source}: {e}") from e
     return f"✓ Verification successful: all {len(config_dict)} key(s) in {source} are valid"
 
 
 def verify_config(config, path: str) -> bool:
     """
-    Verify that every key in the config file at `path` (YAML/JSON) exists on
-    the source config, so typos in a hand-written file are caught at authoring
-    time. Returns True on success.
+    Verify a JSON config file against the source config: every key must exist
+    on the config (catches typos) and the class must accept the dict (catches
+    type errors). Returns True on success.
     """
-    from utils import load_config_overrides
     try:
-        config_dict = load_config_overrides(path)
+        with open(path, "r", encoding="utf-8") as f:
+            config_dict = json.load(f)
     except Exception as e:
-        print(f"✗ Could not read config file {path}: {e}")
-        return False
-    if not isinstance(config_dict, dict):
-        print(f"✗ Config file {path} must contain a mapping of keys to values, got {type(config_dict).__name__}")
+        print(f"✗ Could not read config file {path} as JSON: {e}")
         return False
     try:
-        print(verify_dict(config, config_dict, source=path))
+        print(_check_config_dict(config, config_dict, source=path))
     except ValueError as e:
         print(f"✗ Verification failed: {e}")
         return False
     return True
 
 
-def wizard(config, keep_defaults: bool, ignore_keys: list, depth: int = 0, docs: dict | None = None):
+def _field_hints(config) -> dict:
     """
-    Interactive parameter editor.
+    Type hints for one config level, keyed by field name.
+    dataclasses.fields() gives the annotation exactly as written on each class
+    in the MRO (resolved objects, or strings for forward references), so a
+    single unresolvable name can't poison the rest.
+    """
+    hints: dict = {}
+    for klass in reversed(type(config).__mro__):
+        if not dataclasses.is_dataclass(klass):
+            continue  # e.g. object, or non-dataclass base classes
+        for f in dataclasses.fields(klass):
+            hints[f.name] = f.type
+    return hints
 
+
+def _placeholder(value) -> str:
+    """Render a default value as a placeholder/hint string ([] for empty containers)."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(v) for v in value) if value else "[]"
+    if isinstance(value, Mapping):
+        return "{}"
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    return str(value)
+
+
+def _set_at(obj, keys, value):
+    """Set `value` on a live config (or nested sub-config/dict) along a key path."""
+    node = obj
+    for key in keys[:-1]:
+        node = node[key] if isinstance(node, Mapping) else getattr(node, key)
+    last = keys[-1]
+    if isinstance(node, Mapping):
+        node[last] = value
+    else:
+        setattr(node, last, value)
+
+
+def _subconfig_class_for(hint):
+    """
+    Find a transformers class inside a type hint (e.g. `RopeParameters | dict | None`
+    → RopeParameters) so a plain-dict sub-config's fields get that class's docs.
+    """
+    if hint is None:
+        return None
+    candidates = _union_args(hint)
+    candidates = candidates if candidates is not None else [hint]
+    for cand in candidates:
+        if isinstance(cand, type) and getattr(cand, "__module__", "").startswith("transformers"):
+            return cand
+    return None
+
+
+def wizard(config, depth: int = 0, docs: dict | None = None):
+    """
+    Interactive parameter editor. Prompts for every field of the config (and
+    recurses into nested sub-configs), mutating the config object in place.
+    Enter keeps the current value; a typed value overrides it (scalars are
+    coerced to int/float where possible, lists are comma-separated).
+    The prompt shows the field's class default as a hint — values that differ
+    from the class default are what end up in the generated file.
     `docs` may be pre-resolved by a recursive call (e.g. from a sub-config's
     class docstring); otherwise it's parsed from `config`'s own docstring.
     """
     output_indent = "  " * depth
-    config_dict = {}
     if docs is None:
         docs = get_param_docs(getattr(config, "__doc__", None) or "")
-    hints = type_hints_for(type(config)) if not isinstance(config, dict) else {}
-    if isinstance(config, dict):
-        items = config.items()
-    else:
-        items = config.to_dict().items()
-    for key, value in items:
-        if isinstance(key, str) and key in ignore_keys:
-            print(f"{output_indent}Skipping {key} (internal parameter)")
-            continue
+    defaults = type(config)()
+    hints = _field_hints(config)
+
+    for key, value in config.to_dict().items():
+        if key == "_name_or_path":
+            continue  # internal loading metadata, not part of a config file
 
         spec = docs.get(key)
         if spec:
             print(f"{output_indent}{key}: {str(spec['description']).strip()}")
 
         hint = hints.get(key)
-        if not isinstance(value, (dict, list)):
-            print(f"{output_indent}Type for {key}: {format_type(hint) if hint is not None else 'unknown'}")
-
         kind = field_kind(value, hint)
+        default = getattr(defaults, key, None)
 
-        # if it's nested, recurse (sub-configs arrive as dicts via to_dict()).
-        # Resolve the sub-config's class from the type hint so its fields get docs
-        # (e.g. rope_parameters: RopeParameters | dict | None → RopeParameters.__doc__).
+        # if it's nested, recurse. Sub-configs arrive as live objects (mutated
+        # in place); plain dicts (e.g. rope_parameters) are edited as a copy
+        # and written back.
         if kind == "nested":
             print(f"{output_indent}{key} is nested. Recursing into it.")
-            sub_docs = {}
-            sub_cls = subconfig_class_for(hint)
-            if sub_cls is not None:
-                sub_docs = get_param_docs(getattr(sub_cls, "__doc__", None) or "")
-            ret = wizard(value, keep_defaults, ignore_keys, depth=depth + 1, docs=sub_docs)
-            if len(ret) > 0:
-                config_dict[key] = ret
+            if isinstance(value, Mapping):
+                sub_cls = _subconfig_class_for(hint)
+                sub_docs = get_param_docs(getattr(sub_cls, "__doc__", None) or "") if sub_cls else {}
+                new_value = dict(value)
+                _wizard_dict(new_value, depth + 1, docs=sub_docs)
+                _set_at(config, (key,), new_value)
+            else:
+                wizard(value, depth=depth + 1)
             continue
+
+        if not isinstance(value, (dict, list)):
+            print(f"{output_indent}Type for {key}: {format_type(hint) if hint is not None else 'unknown'}")
 
         # handle lists
         if kind == "list":
             print(f"{output_indent}{key} is a list. Please enter comma-separated values.")
-            user_input = input(f"{output_indent}{key} (default: {value}): ")
+            user_input = input(f"{output_indent}{key} (default: {_placeholder(default)}): ")
             if user_input:
-                config_dict[key] = [coerce_scalar(item) for item in user_input.split(",")]
-            else:
-                if keep_defaults:
-                    config_dict[key] = value
+                _set_at(config, (key,), [coerce_scalar(item.strip()) for item in user_input.split(",") if item.strip()])
             continue
 
         # handle booleans
         if kind == "bool":
-            user_input = input(f"{output_indent}{key} (default: {("Yes" if value else "No")}) [y/n]: ")
+            user_input = input(f"{output_indent}{key} (default: {('Yes' if default else 'No')}) [y/n]: ")
             if user_input.lower() in ["y", "yes", "t", "true"]:
-                config_dict[key] = True
+                _set_at(config, (key,), True)
             elif user_input.lower() in ["n", "no", "f", "false"]:
-                config_dict[key] = False
-            else:
-                if keep_defaults:
-                    config_dict[key] = value
+                _set_at(config, (key,), False)
             continue
 
-        user_input = input(f"{output_indent}{key} (default: {value}): ")
+        user_input = input(f"{output_indent}{key} (default: {_placeholder(default)}): ")
         if user_input:
-            config_dict[key] = coerce_scalar(user_input)
-        else:
-            if keep_defaults:
-                config_dict[key] = value
+            _set_at(config, (key,), coerce_scalar(user_input))
 
-    return config_dict
+
+def _wizard_dict(d: dict, depth: int, docs: dict | None = None):
+    """Wizard prompts for a plain-dict field (e.g. rope_parameters), in place."""
+    output_indent = "  " * depth
+    if docs is None:
+        docs = {}
+    for key in list(d.keys()):
+        value = d[key]
+        if isinstance(value, Mapping):
+            sub = dict(value)
+            _wizard_dict(sub, depth + 1)
+            d[key] = sub
+            continue
+        kind = field_kind(value, None)
+        if kind == "list":
+            user_input = input(f"{output_indent}{key} (default: {_placeholder(value)}): ")
+            if user_input:
+                d[key] = [coerce_scalar(item.strip()) for item in user_input.split(",") if item.strip()]
+        elif kind == "bool":
+            user_input = input(f"{output_indent}{key} (default: {('Yes' if value else 'No')}) [y/n]: ")
+            if user_input.lower() in ["y", "yes", "t", "true"]:
+                d[key] = True
+            elif user_input.lower() in ["n", "no", "f", "false"]:
+                d[key] = False
+        else:
+            user_input = input(f"{output_indent}{key} (default: {_placeholder(value)}): ")
+            if user_input:
+                d[key] = coerce_scalar(user_input)
 
 
 # ── WebUI (Gradio) ─────────────────────────────────────────────────────────────
@@ -237,40 +387,24 @@ def wizard(config, keep_defaults: bool, ignore_keys: list, depth: int = 0, docs:
 # launch_webui() so the terminal modes work without gradio installed.
 # Targets the installed Gradio 6.x API (no gr.Codebox / gr.Download — those
 # don't exist; gr.DownloadButton and gr.Code do).
-
-WEBUI_IGNORE_KEYS = ["_name_or_path", "model_type", "transformers_version"]
-
-
-def _resolve_config(class_name: str | None, from_model: str | None):
-    """
-    Resolve a source config, mirroring main()'s CLI logic:
-    --from_model (HF name or local path) wins over the config class name.
-    Raises ValueError with the same message the CLI would print.
-    """
-    import gradio as gr
-    class_name = (class_name or "").strip()
-    from_model = (from_model or "").strip()
-    if from_model:
-        from transformers import AutoConfig
-        config = AutoConfig.from_pretrained(from_model)
-        return config
-    if not class_name:
-        raise gr.Error("Provide a config class name or an HF model name/path.")
-    from pydoc import locate
-    config_class = locate(f"transformers.{class_name}")
-    if not config_class or not inspect.isclass(config_class):
-        raise gr.Error(f"Config class '{class_name}' not found in transformers.")
-    return config_class()
+#
+# The live config object is the single source of truth. It is held in a
+# gr.State (gen_state) that is re-emitted by the form render function, so the
+# Generate and Save buttons can read it back and mutate/serialize it.
 
 
-def _build_field(key, value, hint, docs, kind, leaves, keys):
+def _build_field(key, value, hint, docs, leaves, keys, defaults=None):
     """
     Build the widget for one config field, recording it in `leaves` as
     (keys, widget, kind, default_value) where `keys` is a tuple of the real
     dict keys from the root to this field — ints stay ints, so mapping keys
     like id2label {0: 'LABEL_0'} round-trip with their original type.
-    Nested dicts recurse into an Accordion, exactly like the terminal wizard
-    (which prompts per entry for mapping dicts). Every widget is keyed by its
+    `defaults` is a fresh instance of the config class for this level (or a
+    dict) supplying the class-default values: a field whose current value
+    differs from its default is shown filled in, one that matches is left
+    empty with the default rendered as a placeholder (editing it is optional —
+    leaving it empty keeps the current value). Nested fields recurse into an
+    Accordion, exactly like the terminal wizard. Every widget is keyed by its
     dotted path so its value survives re-renders of the form.
     """
     import gradio as gr
@@ -278,55 +412,83 @@ def _build_field(key, value, hint, docs, kind, leaves, keys):
     type_str = format_type(hint) if hint is not None else "unknown"
     label = f"{key}  ({type_str})"
     dotted = ".".join(str(k) for k in keys)
+    if isinstance(defaults, Mapping):
+        default = defaults.get(key)
+    elif defaults is not None and hasattr(defaults, key):
+        # hasattr() requires a string key, so it must come after the Mapping
+        # check — nested-dict keys (e.g. id2label) can be ints.
+        default = getattr(defaults, key, None)
+    else:
+        default = None
+    is_set = value != default
+    kind = field_kind(value, hint)
 
     if kind == "nested":
-        with gr.Accordion(label, open=False, key=f"acc-{dotted}"):
-            sub_cls = subconfig_class_for(hint)
-            sub_hints = type_hints_for(sub_cls) if sub_cls is not None else {}
+        if isinstance(value, Mapping):
+            sub_cls = _subconfig_class_for(hint)
             sub_docs = get_param_docs(getattr(sub_cls, "__doc__", None) or "") if sub_cls is not None else {}
-            for sub_key, sub_value in value.items():
-                if sub_key in WEBUI_IGNORE_KEYS:
-                    continue
-                sub_hint = sub_hints.get(sub_key)
-                _build_field(sub_key, sub_value, sub_hint, sub_docs,
-                             field_kind(sub_value, sub_hint), leaves, keys + (sub_key,))
+            with gr.Accordion(label, open=is_set, key=f"acc-{dotted}"):
+                for sub_key, sub_value in value.items():
+                    _build_field(sub_key, sub_value, None, sub_docs,
+                                 leaves, keys + (sub_key,), defaults={})
+        else:
+            sub_hints = _field_hints(value)
+            sub_docs = get_param_docs(getattr(value, "__doc__", None) or "")
+            with gr.Accordion(label, open=is_set, key=f"acc-{dotted}"):
+                for sub_key, sub_value in value.to_dict().items():
+                    if sub_key == "_name_or_path":
+                        continue
+                    _build_field(sub_key, sub_value, sub_hints.get(sub_key), sub_docs,
+                                 leaves, keys + (sub_key,), defaults=type(value)())
         return
 
+    # interactive=True is required, not just a default: with interactive=None
+    # Gradio infers it, and a component carrying a value is inferred to be an
+    # output, which disables editing. These are all editable inputs.
     if kind == "list":
         widget = gr.Textbox(
             label=label,
             key=f"leaf-{dotted}",
-            value=", ".join(str(v) for v in value) if value is not None else "",
+            value=", ".join(str(v) for v in value) if (value is not None and is_set) else "",
+            placeholder=_placeholder(default),
             info=(desc + " — comma-separated values." if desc else "Comma-separated values."),
+            interactive=True,
         )
     elif kind == "bool":
+        checkbox_info = desc
+        if default is not None:
+            checkbox_info = (checkbox_info + " " if checkbox_info else "") \
+                + f"(default: {'Yes' if default else 'No'})"
         widget = gr.Checkbox(label=label, key=f"leaf-{dotted}",
-                             value=bool(value) if value is not None else False, info=desc)
+                             value=bool(value) if value is not None else False,
+                             info=checkbox_info, interactive=True)
     elif kind == "number":
         precision = 0 if isinstance(value, int) and not isinstance(value, bool) else None
         widget = gr.Number(label=label, key=f"leaf-{dotted}",
-                           value=value if value is not None else None, precision=precision, info=desc)
+                           value=value if (value is not None and is_set) else None,
+                           placeholder=_placeholder(default), precision=precision, info=desc,
+                           interactive=True)
     else:  # text
         widget = gr.Textbox(label=label, key=f"leaf-{dotted}",
-                            value="" if value is None else str(value), info=desc)
-    leaves.append((keys, widget, kind, value))
+                            value="" if (value is None or not is_set) else str(value),
+                            placeholder=_placeholder(default), info=desc,
+                            interactive=True)
+    leaves.append((keys, widget, kind, default))
 
 
-def _dict_from_leaves(values: dict, leaves: list) -> dict:
+def _apply_leaves(config, values: dict, leaves: list) -> None:
     """
-    Fold leaf widget values back into a nested dict. An empty widget value
-    (None or blank text) keeps the field's default, so an untouched form
-    round-trips the source config exactly like the terminal dump (incl. null
-    and [] defaults); a changed value is parsed (coerced scalars, comma-split
-    lists). Keys are the real dict keys (tuples), so int mapping keys keep
-    their type. Every field is always present, matching to_dict().
+    Apply leaf widget values onto the live config object. A non-blank widget
+    value is parsed (coerced scalars, comma-split lists) and set along its key
+    path; a blank one leaves the field untouched, so an untouched form keeps
+    the source config exactly as loaded. `values` maps widgets (by their key)
+    to submitted values, as delivered by a gr.render set().
     """
-    config_dict = {}
     for keys, widget, kind, default in leaves:
         raw = values.get(widget)
         if raw is None or (isinstance(raw, str) and not raw.strip()):
-            v = default
-        elif kind == "list":
+            continue
+        if kind == "list":
             v = [coerce_scalar(item.strip()) for item in raw.split(",") if item.strip()]
         elif kind == "number":
             v = raw
@@ -337,76 +499,59 @@ def _dict_from_leaves(values: dict, leaves: list) -> dict:
             v = raw
         else:  # text
             v = coerce_scalar(raw.strip())
-        node = config_dict
-        for k in keys[:-1]:
-            node = node.setdefault(k, {})
-        node[keys[-1]] = v
-    return config_dict
+        _set_at(config, keys, v)
 
 
-def _on_save(yaml_text, path, overwrite):
-    """Write the YAML to a path on the server (mirrors the CLI file-write loop).
+def _on_save(json_text, path, overwrite, root):
+    """Write the generated JSON to a path on the server (mirrors the CLI file-write loop).
 
-    The path is confined to the directory the server was started from so the
-    UI can never write (or clobber) files elsewhere on the machine.
-    The root is computed server-side — it must never be sent to the client,
-    both to avoid leaking the server's working directory and so the
-    confinement check cannot be influenced by user input.
+    `json_text` is the output of `config.to_json_string()` (identical to what
+    `config.to_json_file(path)` would write), so this is the canonical config
+    file. The path is confined to the directory the server was started from so
+    the UI can never write (or clobber) files elsewhere on the machine.
     """
     import gradio as gr
-    # Fully resolve the root as well, so the containment check compares
-    # resolved-to-resolved (a CWD under a symlink would otherwise reject
-    # valid paths spuriously).
-    root = os.path.realpath(os.getcwd())
     path = (path or "").strip()
     if not path:
         raise gr.Error("Enter an output file path.")
-    if not (yaml_text or "").strip():
-        raise gr.Error("Generate the YAML first.")
+    if not (json_text or "").strip():
+        raise gr.Error("Generate the JSON first.")
     target = os.path.realpath(os.path.join(root, path))
     if not (target == root or target.startswith(root + os.sep)):
-        raise gr.Error(f"Paths must be relative and inside the server's current working directory.")
-    try:
-        with open(target, "x") as f:
-            f.write(yaml_text)
-        return f"✓ Written to: {path}"
-    except FileExistsError:
-        if overwrite:
-            with open(target, "w") as f:
-                f.write(yaml_text)
-            return f"✓ Overwritten: {path}"
+        raise gr.Error(f"Path must stay inside {root}.")
+    if os.path.exists(target) and not overwrite:
         raise gr.Error(f"File {path} already exists. Check 'overwrite' to replace it.")
+    with open(target, "w", encoding="utf-8") as f:
+        f.write(json_text)
+    return f"✓ Written to: {path}"
 
 
 def _on_verify(class_name, from_model, file_path, pasted):
-    """Verify a config file path or pasted YAML/JSON contents against the source config."""
+    """Verify a JSON config file path or pasted JSON contents against the source config."""
     import gradio as gr
     file_path = (file_path or "").strip()
     pasted = (pasted or "").strip()
     if bool(file_path) == bool(pasted):
-        raise gr.Error("Provide exactly one of: a config file path, or pasted YAML/JSON contents.")
-    config = _resolve_config(class_name, from_model)
+        raise gr.Error("Provide exactly one of: a config file path, or pasted JSON contents.")
+    try:
+        config = _resolve_config(class_name, from_model)
+    except ValueError as e:
+        return f"✗ {e}"
     if file_path:
-        # Constrain to the server's working directory (computed server-side,
-        # never sent to the client) so the UI can't read files elsewhere.
-        root = os.path.realpath(os.getcwd())
-        target = os.path.realpath(os.path.join(root, file_path))
-        if not (target == root or target.startswith(root + os.sep)):
-            raise gr.Error(f"Path must stay inside {root}.")
-        from utils import load_config_overrides
         try:
-            config_dict = load_config_overrides(target)
+            with open(file_path, "r", encoding="utf-8") as f:
+                config_dict = json.load(f)
             source = file_path
         except Exception as e:
-            return f"✗ Could not read config file {file_path}: {e}"
+            return f"✗ Could not read config file {file_path} as JSON: {e}"
     else:
         try:
-            config_dict = yaml.safe_load(pasted)
-        except yaml.YAMLError as e:
-            return f"✗ Could not parse pasted contents as YAML: {e}"
+            config_dict = json.loads(pasted)
+        except json.JSONDecodeError as e:
+            return f"✗ Could not parse pasted contents as JSON: {e}"
         source = "pasted contents"
     try:
-        return verify_dict(config, config_dict, source=source)
+        return _check_config_dict(config, config_dict, source=source)
     except ValueError as e:
         return f"✗ Verification failed: {e}"
 
@@ -433,9 +578,11 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                 # listener) is built by this render function, which re-runs on
                 # page load and on "Load config". Leaf widgets are keyed by
                 # field path so values survive re-renders; the listener reads
-                # them via a set() of the widgets (delivered as a dict) and
-                # writes to the static components defined below.
-                @gr.render(inputs=[gen_class, gen_model], triggers=[demo.load, gen_load.click])
+                # them via the set of widgets (delivered as a dict keyed by
+                # component) and applies them to the live config of this
+                # render run.
+                @gr.render(inputs=[gen_class, gen_model],
+                           triggers=[demo.load, gen_load.click])
                 def _render_form(class_name, from_model):
                     class_name = (class_name or "").strip()
                     from_model = (from_model or "").strip()
@@ -447,46 +594,45 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                     except Exception as e:
                         gr.Markdown(f"✗ {e}")
                         return
-                    config_dict = config.to_dict()
-                    for key in WEBUI_IGNORE_KEYS:
-                        config_dict.pop(key, None)
-                    hints = type_hints_for(type(config))
                     docs = get_param_docs(getattr(config, "__doc__", None) or "")
+                    hints = _field_hints(config)
                     leaves = []
                     gr.Markdown(
                         f"Loaded **{type(config).__name__}** (model_type: `{config.model_type}`). "
-                        "Leave a field blank to keep its default, change a value to override it, "
-                        "then click **Generate YAML**."
+                        "Fields that differ from their class default are shown filled in; "
+                        "the rest show the default as a placeholder. Edit a value to override "
+                        "it, then click **Generate JSON**."
                     )
                     with gr.Group(key="gen-form"):
-                        for key, value in config_dict.items():
-                            _build_field(key, value, hints.get(key), docs,
-                                         field_kind(value, hints.get(key)), leaves, (key,))
-                    gen_button = gr.Button("Generate YAML", variant="primary", key="gen-button")
+                        for key, value in config.to_dict().items():
+                            if key == "_name_or_path":
+                                continue
+                            _build_field(key, value, hints.get(key), docs, leaves, (key,),
+                                         defaults=type(config)())
+                    gen_button = gr.Button("Generate JSON", variant="primary", key="gen-button")
 
-                    def _on_generate(data, leaves=leaves, model_type=config.model_type):
-                        config_dict = _dict_from_leaves(data, leaves)
-                        yaml_text = yaml.dump(config_dict, default_flow_style=False, sort_keys=False)
-                        # model_type is user-controllable (a local config dir or an HF repo
-                        # can declare anything, and AutoConfig loads unknown types fine), so
-                        # it must never reach a path raw: collapse it to a safe basename.
-                        safe_type = re.sub(r"[^A-Za-z0-9._-]", "_", model_type or "model")
+                    # The live config from this render run; the bare set of
+                    # leaf widgets is delivered to the handler as a dict
+                    # keyed by component (Gradio's set-of-components inputs).
+                    def _on_generate(data, config=config, leaves=leaves):
+                        _apply_leaves(config, data, leaves)
+                        json_text = config.to_json_string()
                         # DownloadButton derives the download filename from Path(value).name,
                         # so write to a stable temp path whose basename is the clean name.
-                        tmp_path = os.path.join(tempfile.gettempdir(), f"config_{safe_type}.yaml")
-                        with open(tmp_path, "w") as f:
-                            f.write(yaml_text)
-                        return yaml_text, tmp_path
+                        tmp_path = os.path.join(tempfile.gettempdir(), f"config_{config.model_type}.json")
+                        config.to_json_file(tmp_path)
+                        return json_text, tmp_path
 
-                    gen_button.click(_on_generate, set(widget for _, widget, _, _ in leaves),
+                    gen_button.click(_on_generate,
+                                     set(widget for _, widget, _, _ in leaves),
                                      outputs=[gen_yaml, gen_download])
 
-                gen_yaml = gr.Code(label="Generated YAML", language="yaml", interactive=False,
+                gen_yaml = gr.Code(label="Generated JSON", language="json", interactive=False,
                                   max_lines=30)
                 gen_download = gr.DownloadButton(label="Download file")
                 with gr.Row():
                     gen_save_path = gr.Textbox(label="Save to path (inside server CWD)", value="",
-                                               placeholder="e.g. model_configs/foo.yaml")
+                                               placeholder="e.g. model_configs/foo.json or ../foo.json")
                     gen_overwrite = gr.Checkbox(label="overwrite if exists", value=False)
                     gen_save = gr.Button("Save to server path")
                 gen_save_status = gr.Markdown()
@@ -497,16 +643,15 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                                            placeholder="e.g. Qwen3MoeConfig")
                     ver_model = gr.Textbox(label="HF model (name or local path)", value=preload_model or "",
                                            placeholder="e.g. Qwen/Qwen4-35B-A3B (wins over class)")
-                gr.Radio(["file path", "pasted contents"], value="file path", label="Input source")
-                ver_path = gr.Textbox(label="Config file path (YAML/JSON, inside server CWD)",
-                                      value=preload_verify_path or "",
-                                      placeholder="e.g. model_configs/foo.yaml")
-                ver_pasted = gr.Textbox(label="Pasted YAML/JSON contents", lines=8, value="")
+                gr.Radio(["file path", "pasted contents"], value="file path",
+                         label="Input source", interactive=True)
+                ver_path = gr.Textbox(label="Config file path (JSON)", value=preload_verify_path or "")
+                ver_pasted = gr.Textbox(label="Pasted JSON contents", lines=8, value="")
                 ver_button = gr.Button("Verify", variant="primary")
                 ver_result = gr.Markdown()
 
         gen_save.click(_on_save,
-                       inputs=[gen_yaml, gen_save_path, gen_overwrite],
+                       inputs=[gen_yaml, gen_save_path, gen_overwrite, gr.State(os.getcwd())],
                        outputs=[gen_save_status])
         ver_button.click(_on_verify, inputs=[ver_class, ver_model, ver_path, ver_pasted],
                          outputs=[ver_result])
@@ -520,7 +665,7 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate default YAML config for transformers model config classes."
+        description="Generate JSON config for transformers model config classes."
     )
     parser.add_argument(
         "config_class",
@@ -530,7 +675,7 @@ def main():
     )
     parser.add_argument(
         "--from_model",
-        help="Hugging Face model name or path instead of a config class (e.g., nomadicsynth/neon-360-0.1). Dumps the model's actual config. Optionally combine with -w."
+        help="Hugging Face model name, path to a directory with config.json, or a config file path (e.g., nomadicsynth/neon-360-0.1). Dumps that model's actual config. Optionally combine with -w."
     )
     parser.add_argument(
         "-o", "--output",
@@ -543,19 +688,14 @@ def main():
         help="Run in wizard mode to interactively set config parameters."
     )
     parser.add_argument(
-        "-k", "--keep-defaults",
-        action="store_true",
-        help="Keep default values for parameters not modified in wizard mode."
-    )
-    parser.add_argument(
         "-v", "--verify",
         metavar="CONFIG_FILE",
-        help="Verify the keys of an existing config file (YAML/JSON) against the source config, catching typos before training. Cannot be combined with -o or -w."
+        help="Verify the keys and values of an existing JSON config file against the source config, catching typos before training. Cannot be combined with -o or -w."
     )
     parser.add_argument(
         "--webui",
         action="store_true",
-        help="Launch the Gradio web UI (Generate + Verify tabs). A config class and/or --from_model, if given, is pre-loaded; --verify pre-fills the Verify tab. Cannot be combined with -o, -w or -k."
+        help="Launch the Gradio web UI (Generate + Verify tabs). A config class and/or --from_model, if given, is pre-loaded; --verify pre-fills the Verify tab. Cannot be combined with -o or -w."
     )
     parser.add_argument(
         "--host",
@@ -574,7 +714,7 @@ def main():
     if args.webui:
         # -o uses nargs='?' so a bare -o is indistinguishable from absent in
         # the parsed args; check the raw argv instead.
-        for flag in ("-o", "--output", "-w", "--wizard", "-k", "--keep-defaults"):
+        for flag in ("-o", "--output", "-w", "--wizard"):
             if flag in sys.argv:
                 print(f"Error: --webui cannot be combined with {flag}.")
                 sys.exit(1)
@@ -582,26 +722,15 @@ def main():
                      host=args.host, port=args.port)
         return
 
-    ignore_keys = ["_name_or_path", "model_type", "transformers_version"]
-
+    try:
+        config = _resolve_config(args.config_class, args.from_model)
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
     if args.from_model:
-        # Dump the config of an actual model (via AutoConfig)
-        from transformers import AutoConfig
-        config = AutoConfig.from_pretrained(args.from_model)
         print(f"Loaded config for model '{args.from_model}' (model_type: {config.model_type})")
-    else:
-        if args.config_class is None:
-            print("Error: provide a config class name or --from_model.")
-            sys.exit(1)
-        # Get config class (locate() returns False, not just None, on some failures)
-        from pydoc import locate
-        config_class = locate(f"transformers.{args.config_class}")
-        if not config_class or not inspect.isclass(config_class):
-            print(f"Error: Config class '{args.config_class}' not found in transformers.")
-            sys.exit(1)
-        config = config_class()
 
-    # --verify <file>: standalone key check for a hand-written config file.
+    # --verify <file>: standalone key/value check for a hand-written config file.
     # It must not be combined with -o or -w (dumps/wizard build keys from the
     # source config, so there is nothing for a file check to add there).
     # (Bare --verify with no path is rejected natively by argparse.)
@@ -611,44 +740,36 @@ def main():
             sys.exit(1)
         sys.exit(0 if verify_config(config, args.verify) else 1)
 
-    # Run wizard mode if specified
+    # Run wizard mode if specified (mutates the config in place)
     if args.wizard:
-        print(f"Running in wizard mode for {args.from_model or args.config_class}. Press Enter to keep default values.")
-        config_dict = wizard(config, args.keep_defaults, ignore_keys=ignore_keys)
-    else:
-        config_dict = config.to_dict()
-        # Remove ignored keys
-        for key in ignore_keys:
-            config_dict.pop(key, None)
+        print(f"Running in wizard mode for {args.from_model or args.config_class}. "
+              "Press Enter to keep the current value.")
+        wizard(config)
+
+    json_output = config.to_json_string()
 
     if args.output is None or args.output == "":
-        args.output = f"config_{config.model_type}.yaml"
+        # No output file: print the config to stdout.
+        print(json_output)
+        return
 
-    yaml_output = yaml.dump(config_dict, default_flow_style=False, sort_keys=False)
-
-    # Write to file if specified
-    if args.output is not None:
-        saved = False
-        while not saved:
-            try:
-                with open(args.output, "x") as f:
-                    f.write(yaml_output)
-                print(f"✓ Written to: {args.output}")
-                saved = True
-            except FileExistsError:
-                overwrite = input(f"File {args.output} already exists. Overwrite? (y/N): ")
-                if overwrite.lower() == "y":
-                    with open(args.output, "w") as f:
-                        f.write(yaml_output)
-                    print(f"✓ Written to: {args.output}")
-                    saved = True
-                elif not overwrite or overwrite.lower() == "n":
-                    new_name = input(f"Enter a new filename for the output (or press Enter to cancel): ")
-                    if new_name:
-                        args.output = new_name
-                    else:
-                        print("Operation cancelled. Exiting.")
-                        sys.exit(0)
+    # Write to file (create / overwrite / rename loop, like the old YAML writer).
+    # to_json_file() writes config.to_json_string(use_diff=True) — the same
+    # canonical config-file content.
+    saved = False
+    while not saved:
+        if os.path.exists(args.output):
+            overwrite = input(f"File {args.output} already exists. Overwrite? (y/N): ")
+            if overwrite.lower() != "y":
+                new_name = input(f"Enter a new filename for the output (or press Enter to cancel): ")
+                if new_name:
+                    args.output = new_name
+                    continue
+                print("Operation cancelled. Exiting.")
+                sys.exit(0)
+        config.to_json_file(args.output)
+        print(f"✓ Written to: {args.output}")
+        saved = True
 
 
 if __name__ == "__main__":
