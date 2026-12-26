@@ -354,7 +354,10 @@ def _on_save(yaml_text, path, overwrite):
     confinement check cannot be influenced by user input.
     """
     import gradio as gr
-    root = os.getcwd()
+    # Fully resolve the root as well, so the containment check compares
+    # resolved-to-resolved (a CWD under a symlink would otherwise reject
+    # valid paths spuriously).
+    root = os.path.realpath(os.getcwd())
     path = (path or "").strip()
     if not path:
         raise gr.Error("Enter an output file path.")
@@ -386,7 +389,7 @@ def _on_verify(class_name, from_model, file_path, pasted):
     if file_path:
         # Constrain to the server's working directory (computed server-side,
         # never sent to the client) so the UI can't read files elsewhere.
-        root = os.getcwd()
+        root = os.path.realpath(os.getcwd())
         target = os.path.realpath(os.path.join(root, file_path))
         if not (target == root or target.startswith(root + os.sep)):
             raise gr.Error(f"Path must stay inside {root}.")
