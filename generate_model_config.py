@@ -17,6 +17,7 @@ Verify tab. Cannot be combined with -o, -w or -k.
 import argparse
 import inspect
 import os
+import re
 import sys
 import tempfile
 import typing
@@ -463,9 +464,13 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                     def _on_generate(data, leaves=leaves, model_type=config.model_type):
                         config_dict = _dict_from_leaves(data, leaves)
                         yaml_text = yaml.dump(config_dict, default_flow_style=False, sort_keys=False)
+                        # model_type is user-controllable (a local config dir or an HF repo
+                        # can declare anything, and AutoConfig loads unknown types fine), so
+                        # it must never reach a path raw: collapse it to a safe basename.
+                        safe_type = re.sub(r"[^A-Za-z0-9._-]", "_", model_type or "model")
                         # DownloadButton derives the download filename from Path(value).name,
                         # so write to a stable temp path whose basename is the clean name.
-                        tmp_path = os.path.join(tempfile.gettempdir(), f"config_{model_type}.yaml")
+                        tmp_path = os.path.join(tempfile.gettempdir(), f"config_{safe_type}.yaml")
                         with open(tmp_path, "w") as f:
                             f.write(yaml_text)
                         return yaml_text, tmp_path
