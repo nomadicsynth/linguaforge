@@ -116,7 +116,13 @@ def main():
     )
     parser.add_argument(
         "config_class",
+        nargs="?",
+        default=None,
         help="Model config class name (e.g., BertConfig, RobertaConfig)"
+    )
+    parser.add_argument(
+        "--from_model",
+        help="Hugging Face model name or path instead of a config class (e.g., nomadicsynth/neon-360-0.1). Dumps the model's actual config."
     )
     parser.add_argument(
         "-o", "--output",
@@ -142,21 +148,28 @@ def main():
 
     args = parser.parse_args()
 
-    # Get config class
-    from pydoc import locate
-    config_class = locate(f"transformers.{args.config_class}")
-    if config_class is None:
-        print(f"Error: Config class '{args.config_class}' not found in transformers.")
-        sys.exit(1)
-
-    # Generate YAML
-    config = config_class()
-
     ignore_keys = ["_name_or_path", "model_type", "transformers_version"]
+
+    if args.from_model:
+        # Dump the config of an actual model (via AutoConfig)
+        from transformers import AutoConfig
+        config = AutoConfig.from_pretrained(args.from_model)
+        print(f"Loaded config for model '{args.from_model}' (model_type: {config.model_type})")
+    else:
+        if args.config_class is None:
+            print("Error: provide a config class name or --from_model.")
+            sys.exit(1)
+        # Get config class
+        from pydoc import locate
+        config_class = locate(f"transformers.{args.config_class}")
+        if config_class is None:
+            print(f"Error: Config class '{args.config_class}' not found in transformers.")
+            sys.exit(1)
+        config = config_class()
 
     # Run wizard mode if specified
     if args.wizard:
-        print(f"Running in wizard mode for {args.config_class}. Press Enter to keep default values.")
+        print(f"Running in wizard mode for {args.from_model or args.config_class}. Press Enter to keep default values.")
         config_dict = wizard(config, args.keep_defaults, ignore_keys=ignore_keys)
     else:
         config_dict = config.to_dict()
