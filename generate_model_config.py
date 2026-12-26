@@ -343,13 +343,17 @@ def _dict_from_leaves(values: dict, leaves: list) -> dict:
     return config_dict
 
 
-def _on_save(yaml_text, path, overwrite, root):
+def _on_save(yaml_text, path, overwrite):
     """Write the YAML to a path on the server (mirrors the CLI file-write loop).
 
     The path is confined to the directory the server was started from so the
     UI can never write (or clobber) files elsewhere on the machine.
+    The root is computed server-side — it must never be sent to the client,
+    both to avoid leaking the server's working directory and so the
+    confinement check cannot be influenced by user input.
     """
     import gradio as gr
+    root = os.getcwd()
     path = (path or "").strip()
     if not path:
         raise gr.Error("Enter an output file path.")
@@ -359,12 +363,12 @@ def _on_save(yaml_text, path, overwrite, root):
     if not (target == root or target.startswith(root + os.sep)):
         raise gr.Error(f"Path must stay inside {root}.")
     try:
-        with open(path, "x") as f:
+        with open(target, "x") as f:
             f.write(yaml_text)
         return f"✓ Written to: {path}"
     except FileExistsError:
         if overwrite:
-            with open(path, "w") as f:
+            with open(target, "w") as f:
                 f.write(yaml_text)
             return f"✓ Overwritten: {path}"
         raise gr.Error(f"File {path} already exists. Check 'overwrite' to replace it.")
@@ -379,9 +383,15 @@ def _on_verify(class_name, from_model, file_path, pasted):
         raise gr.Error("Provide exactly one of: a config file path, or pasted YAML/JSON contents.")
     config = _resolve_config(class_name, from_model)
     if file_path:
+        # Constrain to the server's working directory (computed server-side,
+        # never sent to the client) so the UI can't read files elsewhere.
+        root = os.getcwd()
+        target = os.path.realpath(os.path.join(root, file_path))
+        if not (target == root or target.startswith(root + os.sep)):
+            raise gr.Error(f"Path must stay inside {root}.")
         from utils import load_config_overrides
         try:
-            config_dict = load_config_overrides(file_path)
+            config_dict = load_config_overrides(target)
             source = file_path
         except Exception as e:
             return f"✗ Could not read config file {file_path}: {e}"
@@ -468,7 +478,7 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                 gen_download = gr.DownloadButton(label="Download file")
                 with gr.Row():
                     gen_save_path = gr.Textbox(label="Save to path (inside server CWD)", value="",
-                                               placeholder="e.g. model_configs/foo.yaml or ../foo.yaml")
+                                               placeholder="e.g. model_configs/foo.yaml")
                     gen_overwrite = gr.Checkbox(label="overwrite if exists", value=False)
                     gen_save = gr.Button("Save to server path")
                 gen_save_status = gr.Markdown()
@@ -480,13 +490,15 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                     ver_model = gr.Textbox(label="HF model (name or local path)", value=preload_model or "",
                                            placeholder="e.g. Qwen/Qwen4-35B-A3B (wins over class)")
                 gr.Radio(["file path", "pasted contents"], value="file path", label="Input source")
-                ver_path = gr.Textbox(label="Config file path (YAML/JSON)", value=preload_verify_path or "")
+                ver_path = gr.Textbox(label="Config file path (YAML/JSON, inside server CWD)",
+                                      value=preload_verify_path or "",
+                                      placeholder="e.g. model_configs/foo.yaml")
                 ver_pasted = gr.Textbox(label="Pasted YAML/JSON contents", lines=8, value="")
                 ver_button = gr.Button("Verify", variant="primary")
                 ver_result = gr.Markdown()
 
         gen_save.click(_on_save,
-                       inputs=[gen_yaml, gen_save_path, gen_overwrite, gr.State(os.getcwd())],
+                       inputs=[gen_yaml, gen_save_path, gen_overwrite],
                        outputs=[gen_save_status])
         ver_button.click(_on_verify, inputs=[ver_class, ver_model, ver_path, ver_pasted],
                          outputs=[ver_result])
