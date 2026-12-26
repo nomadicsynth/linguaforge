@@ -163,7 +163,7 @@ def wizard(config, keep_defaults: bool, ignore_keys: list, depth: int = 0, docs:
 
         # handle booleans
         if isinstance(value, bool) or (hint is not None and hint is bool):
-            user_input = input(f"{output_indent}{key} (default: {value}) [y/n]: ")
+            user_input = input(f"{output_indent}{key} (default: {("Yes" if value else "No")}) [y/n]: ")
             if user_input.lower() in ["y", "yes", "t", "true"]:
                 config_dict[key] = True
             elif user_input.lower() in ["n", "no", "f", "false"]:
