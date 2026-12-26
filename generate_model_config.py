@@ -542,8 +542,14 @@ def _on_verify(class_name, from_model, file_path, pasted):
     except ValueError as e:
         return f"✗ {e}"
     if file_path:
+        # Constrain to the server's working directory (computed server-side,
+        # never sent to the client) so the UI can't read files elsewhere.
+        root = os.getcwd()
+        target = os.path.realpath(os.path.join(root, file_path))
+        if not (target == root or target.startswith(root + os.sep)):
+            raise gr.Error(f"Path must stay inside {root}.")
         try:
-            with open(file_path, "r", encoding="utf-8") as f:
+            with open(target, "r", encoding="utf-8") as f:
                 config_dict = json.load(f)
             source = file_path
         except Exception as e:
@@ -636,7 +642,7 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                 gen_download = gr.DownloadButton(label="Download file")
                 with gr.Row():
                     gen_save_path = gr.Textbox(label="Save to path (inside server CWD)", value="",
-                                               placeholder="e.g. model_configs/foo.json or ../foo.json")
+                                               placeholder="e.g. model_configs/foo.json")
                     gen_overwrite = gr.Checkbox(label="overwrite if exists", value=False)
                     gen_save = gr.Button("Save to server path")
                 gen_save_status = gr.Markdown()
@@ -649,7 +655,9 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                                            placeholder="e.g. Qwen/Qwen4-35B-A3B (wins over class)")
                 gr.Radio(["file path", "pasted contents"], value="file path",
                          label="Input source", interactive=True)
-                ver_path = gr.Textbox(label="Config file path (JSON)", value=preload_verify_path or "")
+                ver_path = gr.Textbox(label="Config file path (JSON, inside server CWD)",
+                                      value=preload_verify_path or "",
+                                      placeholder="e.g. model_configs/foo.json")
                 ver_pasted = gr.Textbox(label="Pasted JSON contents", lines=8, value="")
                 ver_button = gr.Button("Verify", variant="primary")
                 ver_result = gr.Markdown()
