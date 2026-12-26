@@ -25,6 +25,7 @@ import dataclasses
 import inspect
 import json
 import os
+import re
 import sys
 import tempfile
 import typing
@@ -514,7 +515,9 @@ def _on_save(json_text, path, overwrite):
     confinement check cannot be influenced by user input.
     """
     import gradio as gr
-    root = os.getcwd()
+    # Fully resolve the root too, so the containment check is resolved-to-
+    # resolved (a CWD under a symlink would otherwise reject valid paths).
+    root = os.path.realpath(os.getcwd())
     path = (path or "").strip()
     if not path:
         raise gr.Error("Enter an output file path.")
@@ -522,7 +525,7 @@ def _on_save(json_text, path, overwrite):
         raise gr.Error("Generate the JSON first.")
     target = os.path.realpath(os.path.join(root, path))
     if not (target == root or target.startswith(root + os.sep)):
-        raise gr.Error(f"Path must stay inside {root}.")
+        raise gr.Error("Paths must be relative and inside the server's current working directory.")
     if os.path.exists(target) and not overwrite:
         raise gr.Error(f"File {path} already exists. Check 'overwrite' to replace it.")
     with open(target, "w", encoding="utf-8") as f:
@@ -544,10 +547,10 @@ def _on_verify(class_name, from_model, file_path, pasted):
     if file_path:
         # Constrain to the server's working directory (computed server-side,
         # never sent to the client) so the UI can't read files elsewhere.
-        root = os.getcwd()
+        root = os.path.realpath(os.getcwd())
         target = os.path.realpath(os.path.join(root, file_path))
         if not (target == root or target.startswith(root + os.sep)):
-            raise gr.Error(f"Path must stay inside {root}.")
+            raise gr.Error("Paths must be relative and inside the server's current working directory.")
         try:
             with open(target, "r", encoding="utf-8") as f:
                 config_dict = json.load(f)
@@ -627,9 +630,13 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                     def _on_generate(data, config=config, leaves=leaves):
                         _apply_leaves(config, data, leaves)
                         json_text = config.to_json_string()
+                        # model_type is user-controllable (a local config dir or an HF
+                        # repo can declare anything), so it must never reach a path raw:
+                        # collapse it to a safe basename.
+                        safe_type = re.sub(r"[^A-Za-z0-9._-]", "_", config.model_type or "model")
                         # DownloadButton derives the download filename from Path(value).name,
                         # so write to a stable temp path whose basename is the clean name.
-                        tmp_path = os.path.join(tempfile.gettempdir(), f"config_{config.model_type}.json")
+                        tmp_path = os.path.join(tempfile.gettempdir(), f"config_{safe_type}.json")
                         config.to_json_file(tmp_path)
                         return json_text, tmp_path
 
