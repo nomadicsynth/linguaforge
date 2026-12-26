@@ -54,13 +54,10 @@ def setup_arg_parser():
     model_name_group.add_argument("--template_model_name", type=str, help="Template model name")
     model_name_group.add_argument("--resume_from_checkpoint", type=str, help="Path to the checkpoint to resume training from")
 
-    parser.add_argument("--hidden_size", type=int, default=None, help="Size of the hidden states in the transformer layers")
-    parser.add_argument("--intermediate_size", type=int, default=None, help="Size of the feed-forward network in the transformer layers")
-    parser.add_argument("--num_attention_heads", type=int, default=None, help="Number of attention heads")
-    parser.add_argument("--num_key_value_heads", type=int, default=None, help="Number of key-value heads")
-    parser.add_argument("--num_hidden_layers", type=int, default=None, help="Number of transformer layers")
     parser.add_argument("--context_length", type=int, default=None, help="Maximum sequence length")
-    parser.add_argument("--tie_word_embeddings", action="store_true", help="Tie the input and output word embeddings")
+    parser.add_argument("--model_config", type=str, default=None, help="Path to a YAML/JSON file with a partial or full model config dict. Deep-merged onto the template model's config (keys may use dot paths for nested sub-configs, e.g. text_config.num_hidden_layers).")
+    parser.add_argument("--model_config_overrides", type=str, nargs="+", default=None, help="Inline model config overrides as key=value pairs (values parsed as JSON where possible), deep-merged after --model_config. Dot paths allowed, e.g. 'num_hidden_layers=8' or 'text_config.num_attention_heads=16'.")
+    parser.add_argument("--init_embeddings_from_model", type=str, default=None, help="Path to a model to initialize the embeddings from")
     parser.add_argument("--flash_attn", action="store_true", help="Use Flash Attention")
 
     # Dataset
@@ -166,28 +163,10 @@ def setup_arg_parser():
     parser.add_argument("--opt_lr", action="store_true", help="Optimize the learning rate")
     parser.add_argument("--lr_range", type=float, nargs=2,
                         default=[1e-5, 1e-2], help="Range of learning rates to use for hyperparameter search")
-    parser.add_argument("--opt_dtype", action="store_true", help="Optimize the data type")
-    parser.add_argument("--dtype_categorical", type=str, nargs="+",
-                        default=["float16", "bfloat16"], help="Categorical values for the data type to use")
     parser.add_argument("--opt_lr_scheduler_type", action="store_true", help="Optimize the learning rate scheduler type")
     parser.add_argument("--lr_scheduler_types", type=str, nargs="+", default=[
                         "linear", "cosine", "cosine_with_restarts", "polynomial"], help="Categorical values for the learning rate scheduler type")
-    parser.add_argument("--opt_hidden_size", action="store_true", help="Optimize the hidden size")
-    parser.add_argument("--hidden_size_categorical", type=int, nargs="+",
-                        default=[128, 256, 512, 1024], help="Categorical values for the hidden size")
-    parser.add_argument("--opt_intermediate_size", action="store_true", help="Optimize the intermediate size")
-    parser.add_argument("--intermediate_size_categorical", type=int, nargs="+",
-                        default=[256, 512, 1024, 2048, 4096], help="Categorical values for the intermediate size")
-    parser.add_argument("--opt_attention", action="store_true", help="Optimize the number of attention heads and kv heads simultaneously (recommended)")
-    parser.add_argument("--opt_num_attention_heads", action="store_true", help="Optimize the number of attention heads")
-    parser.add_argument("--num_attention_heads_categorical", type=int, nargs="+",
-                        default=[8, 12, 16, 32], help="Categorical values for the number of attention heads")
-    parser.add_argument("--opt_num_key_value_heads", action="store_true", help="Optimize the number of key-value heads")
-    parser.add_argument("--num_key_value_heads_categorical", type=int, nargs="+",
-                        default=[2, 4, 8, 16, 32], help="Categorical values for the number of key-value heads")
-    parser.add_argument("--opt_num_hidden_layers", action="store_true", help="Optimize the number of hidden layers")
-    parser.add_argument("--num_hidden_layers_range", type=int, nargs=2,
-                        default=[1, 18], help="Range of hidden layers to use for hyperparameter search")
+    parser.add_argument("--opt_model_config", type=str, default=None, help="Path to a YAML file describing a search space over model config keys (any key the config supports, dot paths for nested sub-configs). Replaces the old per-field opt_* model flags.")
     parser.add_argument("--opt_train_epochs", action="store_true", help="Optimize the number of training epochs")
     parser.add_argument("--train_epochs_range", type=int, nargs=2,
                         default=[1, 7], help="Range of training epochs to use for hyperparameter search")

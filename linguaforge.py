@@ -4,7 +4,9 @@ import os
 os.environ['TORCH_NCCL_BLOCKING_WAIT'] = '1'
 os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
 
-from utils import print_if_main_process, is_main_process
+from utils import (print_if_main_process, is_main_process, deep_update_config,
+                   parse_key_value_overrides, load_config_overrides,
+                   load_optuna_model_config_space, validate_config_keys)
 
 print("Main process:", is_main_process)
 print("Local rank:", os.environ.get("LOCAL_RANK", -1))
@@ -35,13 +37,12 @@ if torch.cuda.is_available():
 else:
     raise RuntimeError("No CUDA device found. Please use a CUDA-enabled device for training.")
 
-import itertools
 import json
 import math
 import sys
 import time
 import warnings
-from typing import Dict, List
+from typing import Dict
 
 import evaluate
 import optuna
@@ -103,6 +104,32 @@ args.dtype = (
     else torch.float16 if args.dtype == "float16"
     else torch.float32
 )
+
+# Load the model config overrides (from --model_config file and --model_config_overrides CLI pairs)
+model_config_overrides = {}
+if args.model_config:
+    print_if_main_process(f"Loading model config overrides from {args.model_config}...")
+    loaded = load_config_overrides(args.model_config)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Model config file {args.model_config} must contain a mapping of config keys to values")
+    model_config_overrides.update(loaded)
+if args.model_config_overrides:
+    model_config_overrides.update(parse_key_value_overrides(args.model_config_overrides))
+if model_config_overrides and args.pretrained_model_name_or_path:
+    raise ValueError(
+        "--model_config/--model_config_overrides can only be used with --template_model_name, "
+        "not with --pretrained_model_name_or_path (overriding the architecture of a pretrained checkpoint would break it)."
+    )
+
+# Load the Optuna search space over model config keys (if enabled)
+optuna_model_config_space = {}
+if args.opt_model_config:
+    if not args.run_hyperparameter_search:
+        raise ValueError("--opt_model_config can only be used together with --run_hyperparameter_search")
+    if not args.template_model_name:
+        raise ValueError("--opt_model_config requires --template_model_name")
+    optuna_model_config_space = load_optuna_model_config_space(args.opt_model_config)
+    print_if_main_process(f"Optuna model config search space: {optuna_model_config_space}")
 
 # Optuna study settings
 study_dir = f"{args.output_dir}/optuna-study-{timestamp}"
@@ -190,31 +217,6 @@ def compute_objective(metrics: dict[str, float]) -> float:
         return metrics["eval_loss"]
 
 
-def generate_valid_attention_kv_configs() -> List[Dict[str, int]]:
-    attention_heads = args.num_attention_heads_categorical if args.opt_num_attention_heads else [args.num_attention_heads]
-    key_value_heads = args.num_key_value_heads_categorical if args.opt_num_key_value_heads else [args.num_key_value_heads]
-    
-    valid_configs = []
-    
-    for ah, kvh in itertools.product(attention_heads, key_value_heads):
-        if ah % kvh == 0:
-            valid_configs.append(f"{ah}_{kvh}")
-    
-    return valid_configs
-
-
-if args.opt_attention or (args.opt_num_attention_heads and args.opt_num_key_value_heads):
-    valid_attention_kv_configs = generate_valid_attention_kv_configs()
-
-
-def parse_attention_kv_config(config_str: str) -> Dict[str, int]:
-    num_attention_heads, num_key_value_heads = map(int, config_str.split('_'))
-    return {
-        "num_attention_heads": num_attention_heads,
-        "num_key_value_heads": num_key_value_heads
-    }
-
-
 # Hyperparameter search space
 def hp_space(trial: optuna.Trial) -> dict:
     global args
@@ -243,25 +245,15 @@ def hp_space(trial: optuna.Trial) -> dict:
     if args.opt_warmup_steps:
         space["warmup_steps"] = trial.suggest_int("warmup_steps", args.warmup_steps_range[0], args.warmup_steps_range[1])
 
-    # Model Configuration
-    if args.opt_dtype:
-        space["dtype"] = trial.suggest_categorical("dtype", args.dtype_categorical)
-    if args.opt_hidden_size:
-        space["hidden_size"] = trial.suggest_categorical("hidden_size", args.hidden_size_categorical)
-    if args.opt_intermediate_size:
-        space["intermediate_size"] = trial.suggest_categorical("intermediate_size", args.intermediate_size_categorical)
-    if args.opt_num_hidden_layers:
-        space["num_hidden_layers"] = trial.suggest_int("num_hidden_layers", args.num_hidden_layers_range[0], args.num_hidden_layers_range[1])
-
-    if args.opt_attention or (args.opt_num_attention_heads and args.opt_num_key_value_heads):
-        suggestion = trial.suggest_categorical("attention_kv_config", valid_attention_kv_configs)
-        suggestion = parse_attention_kv_config(suggestion)
-        space.update(suggestion)
-    else:
-        if args.opt_num_attention_heads:
-            space["num_attention_heads"] = trial.suggest_categorical("num_attention_heads", args.num_attention_heads_categorical)
-        elif args.opt_num_key_value_heads:
-            space["num_key_value_heads"] = trial.suggest_categorical("num_key_value_heads", args.num_key_value_heads_categorical)
+    # Model Configuration (generic search space over any config key)
+    for key, spec in optuna_model_config_space.items():
+        spec_type = spec["type"]
+        if spec_type == "int":
+            space[key] = trial.suggest_int(key, spec["low"], spec["high"])
+        elif spec_type == "float":
+            space[key] = trial.suggest_float(key, spec["low"], spec["high"], log=spec["log"])
+        elif spec_type == "categorical":
+            space[key] = trial.suggest_categorical(key, spec["choices"])
 
     return space
 
@@ -354,49 +346,45 @@ def model_init(trial: optuna.Trial | None=None) -> PreTrainedModel:
         )
     elif args.template_model_name:
         # TODO: Experiment with initialising the input embeddings from another model. Inspired by "Let Me Grok for You: Accelerating Grokking via Embedding Transfer from a Weaker Model", Xu et al (2025). arXiv:2504.13292v1 [cs.LG] 17 Apr 2025
-        model_config = {**model_kwargs}
+        # Load the template model's config, then deep-merge overrides onto it
+        config_kwargs = {}
+        if args.flash_attn:
+            config_kwargs["attn_implementation"] = "kernels-community/flash-attn2"
+        model_config = AutoConfig.from_pretrained(args.template_model_name, use_kernels=True, **config_kwargs)
 
-        if args.hidden_size is not None:
-            model_config["hidden_size"] = args.hidden_size
-        if args.intermediate_size is not None:
-            model_config["intermediate_size"] = args.intermediate_size
-        if args.num_hidden_layers is not None:
-            model_config["num_hidden_layers"] = args.num_hidden_layers
-        if args.num_attention_heads is not None:
-            model_config["num_attention_heads"] = args.num_attention_heads
-        if args.num_key_value_heads is not None:
-            model_config["num_key_value_heads"] = args.num_key_value_heads
-        if args.context_length is not None:
-            model_config["max_position_embeddings"] = args.context_length
-        if args.tie_word_embeddings is not None:
-            model_config["tie_word_embeddings"] = args.tie_word_embeddings
+        # Base values that were previously passed as from_pretrained kwargs
+        model_config.dtype = args.dtype
+        model_config.use_cache = False if args.gradient_checkpointing else True
+        model_config.pad_token_id = tokenizer.pad_token_id if tokenizer is not None else None
+        if hasattr(model_config, "sliding_window"):
+            model_config.sliding_window = None
 
-        model_config.update({
-            "use_cache": False if args.gradient_checkpointing else True,
-            "pad_token_id": tokenizer.pad_token_id if tokenizer is not None else None,
-            "sliding_window": None,
-            "dtype": args.dtype,
-        })
+        # Apply the user's model config overrides (file + CLI), deep-merged
+        if model_config_overrides:
+            validate_config_keys(model_config, model_config_overrides, source="--model_config overrides")
+            deep_update_config(model_config, model_config_overrides)
 
+        # Apply the trial's suggested values for any model config keys in the search space
         if trial is not None:
-            space = trial.params
+            trial_overrides = {key: value for key, value in trial.params.items() if key in optuna_model_config_space}
+            if "dtype" in trial_overrides:
+                # Convert string dtype names to torch dtypes
+                dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
+                trial_overrides["dtype"] = dtype_map.get(trial_overrides["dtype"], trial_overrides["dtype"])
+            if trial_overrides:
+                validate_config_keys(model_config, trial_overrides, source="--opt_model_config search space")
+                deep_update_config(model_config, trial_overrides)
 
-            if "dtype" in space:
-                model_config["dtype"] = space["dtype"]
-            if "hidden_size" in space:
-                model_config["hidden_size"] = space["hidden_size"]
-            if "intermediate_size" in space:
-                model_config["intermediate_size"] = space["intermediate_size"]
-            if "num_hidden_layers" in space:
-                model_config["num_hidden_layers"] = space["num_hidden_layers"]
-            if "num_attention_heads" in space:
-                model_config["num_attention_heads"] = space["num_attention_heads"]
-            if "num_key_value_heads" in space:
-                model_config["num_key_value_heads"] = space["num_key_value_heads"]
-            if "attention_kv_config" in space:
-                model_config.update(parse_attention_kv_config(space["attention_kv_config"]))
+        # Apply context length last so it wins over any override, on the top level
+        # and on any sub-config that defines max_position_embeddings (e.g. text_config)
+        if args.context_length is not None:
+            from transformers import PretrainedConfig
+            if hasattr(model_config, "max_position_embeddings"):
+                model_config.max_position_embeddings = args.context_length
+            for value in vars(model_config).values():
+                if isinstance(value, PretrainedConfig) and hasattr(value, "max_position_embeddings"):
+                    value.max_position_embeddings = args.context_length
 
-        model_config = AutoConfig.from_pretrained(args.template_model_name, use_kernels=True, **model_config)
         model = AutoModelForCausalLM.from_config(model_config)
 
     # Move the model to the device
