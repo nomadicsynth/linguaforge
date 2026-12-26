@@ -1,4 +1,7 @@
 import os
+import sys
+import types
+import typing
 
 
 # Print the local rank
@@ -70,6 +73,55 @@ def deep_update_config(config, overrides: dict):
     return config
 
 
+def _union_args(hint):
+    """typing.get_args(hint) if `hint` is a union (typing.Union or PEP 604 `X | Y`), else None."""
+    origin = typing.get_origin(hint)
+    if origin is typing.Union or origin is types.UnionType:
+        return typing.get_args(hint)
+    return None
+
+
+def type_hints_for(config_cls) -> dict:
+    """
+    Best-effort resolved type hints for a config class, keyed by field name.
+    typing.get_type_hints() fails for the whole class if any single annotation
+    references a name unresolvable in that module's namespace (happens in
+    transformers config modules, e.g. `torch`), so fall back to resolving each
+    annotation individually in its own class's module namespace.
+    """
+    try:
+        return typing.get_type_hints(config_cls)
+    except Exception:
+        pass
+    hints = {}
+    for klass in reversed(config_cls.__mro__):
+        module = sys.modules.get(getattr(klass, "__module__", ""))
+        ns = vars(module) if module is not None else None
+        if ns is None:
+            continue
+        for key, raw in (getattr(klass, "__annotations__", {}) or {}).items():
+            try:
+                hints[key] = eval(raw, ns) if isinstance(raw, str) else raw
+            except Exception:
+                continue  # unresolvable annotation: skip just this key
+    return hints
+
+
+def subconfig_class_for(hint):
+    """
+    Find a transformers class inside a type hint (e.g. `RopeParameters | dict | None`
+    → RopeParameters) so a plain-dict sub-config's fields can be validated.
+    """
+    if hint is None:
+        return None
+    candidates = _union_args(hint)
+    candidates = candidates if candidates is not None else [hint]
+    for cand in candidates:
+        if isinstance(cand, type) and getattr(cand, "__module__", "").startswith("transformers"):
+            return cand
+    return None
+
+
 def validate_config_keys(config, overrides: dict, source: str = "overrides") -> None:
     """
     Validate that each key in `overrides` exists on the config, so typos are caught early.
@@ -102,9 +154,31 @@ def validate_config_keys(config, overrides: dict, source: str = "overrides") -> 
             if not hasattr(config, key):
                 unknown.append(key)
             elif isinstance(value, dict):
-                for sub_key in value:
-                    if resolve(config, f"{key}.{sub_key}") is _NOT_FOUND:
-                        unknown.append(f"{key}.{sub_key}")
+                from transformers import PretrainedConfig
+
+                current = getattr(config, key, None)
+                if isinstance(current, PretrainedConfig):
+                    # Sub-config with a fixed field set (e.g. text_config):
+                    # an unknown field is almost certainly a typo.
+                    for sub_key in value:
+                        if not hasattr(current, sub_key):
+                            unknown.append(f"{key}.{sub_key}")
+                elif isinstance(current, dict):
+                    # Plain-dict sub-config (e.g. rope_parameters): free-form,
+                    # deep_update merges new keys. Validate against the
+                    # annotated class's fields when resolvable
+                    # (RopeParameters | dict | None → RopeParameters), so
+                    # typos are still caught while legitimate new fields pass.
+                    hints = type_hints_for(type(config))
+                    sub_cls = subconfig_class_for(hints.get(key))
+                    if sub_cls is not None:
+                        known = set(
+                            getattr(sub_cls, "__dataclass_fields__", {})
+                            or vars(sub_cls).get("__annotations__", {})
+                        )
+                        for sub_key in value:
+                            if sub_key not in known:
+                                unknown.append(f"{key}.{sub_key}")
     if unknown:
         raise ValueError(
             f"Unknown config key(s) in {source}: {', '.join(unknown)}. "
