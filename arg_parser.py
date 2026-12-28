@@ -49,13 +49,13 @@ def setup_arg_parser():
     parser.add_argument("--gpu_devices", type=str, default="0", help="GPU devices to use")
 
     # Model
-    model_name_group = parser.add_mutually_exclusive_group(required=True)
+    model_name_group = parser.add_mutually_exclusive_group(required=False)
     model_name_group.add_argument("--pretrained_model_name_or_path", type=str, help="Name or path of the pretrained model")
-    model_name_group.add_argument("--template_model_name", type=str, help="Template model name")
+    model_name_group.add_argument("--template_model_name", type=str, help="Template model name. Used as the config base when no --model_config is given; also the tokenizer source unless --tokenizer_name_or_path is set.")
     model_name_group.add_argument("--resume_from_checkpoint", type=str, help="Path to the checkpoint to resume training from")
 
     parser.add_argument("--context_length", type=int, default=None, help="Maximum sequence length")
-    parser.add_argument("--model_config", type=str, default=None, help="Path to a YAML/JSON file with a partial or full model config dict. Deep-merged onto the template model's config (keys may use dot paths for nested sub-configs, e.g. text_config.num_hidden_layers).")
+    parser.add_argument("--model_config", type=str, default=None, help="Path to a JSON model config file (an HF model name, a directory with config.json, or a config file path) — the single source of truth for the model architecture. Loaded with AutoConfig.from_pretrained. Cannot be combined with --pretrained_model_name_or_path or --template_model_name; set --tokenizer_name_or_path in that case.")
     parser.add_argument("--model_config_overrides", type=str, nargs="+", default=None, help="Inline model config overrides as key=value pairs (values parsed as JSON where possible), deep-merged after --model_config. Dot paths allowed, e.g. 'num_hidden_layers=8' or 'text_config.num_attention_heads=16'.")
     parser.add_argument("--init_embeddings_from_model", type=str, default=None, help="Path to a model to initialize the embeddings from")
     parser.add_argument("--flash_attn", action="store_true", help="Use Flash Attention")
@@ -81,7 +81,7 @@ def setup_arg_parser():
     parser.add_argument("--dataset_cache_path", type=str, default=None, help="Path to save the prepared dataset cache")
 
     # Tokenization
-    parser.add_argument("--tokenizer_name_or_path", type=str, default=None, help="Name or path of the tokeniser")
+    parser.add_argument("--tokenizer_name_or_path", type=str, default=None, help="Name or path of the tokeniser. Required when --model_config is used without --template_model_name/--pretrained_model_name_or_path.")
     parser.add_argument("--additional_special_tokens", type=str, nargs="+",
                         default=None, help="Additional special tokens to add to the tokenizer")
     parser.add_argument("--chat_template", type=str, default=None, help="Chat template for chatbot training")
@@ -197,7 +197,10 @@ def parse_args(args=None, namespace=None):
     parser = setup_arg_parser()
 
     if args is None:
-        args = sys.argv.copy()
+        # Drop sys.argv[0] (the script name) — previously it was only stripped in
+        # the --config_file branch, so any invocation without --config_file failed
+        # with "unrecognized arguments: <script name>".
+        args = sys.argv[1:]
 
     # If a config file is specified, load it
     if "--config_file" in args:
@@ -221,10 +224,17 @@ def parse_args(args=None, namespace=None):
             else:
                 new_args.append(f"--{key}={value}")
 
-        new_args.extend(args[1:])  # Append the rest of the command line arguments after the config file
+        new_args.extend(args)  # Append the rest of the command line arguments after the config file
         args = new_args
 
     parsed_args = parser.parse_args(args, namespace)
+
+    if not (parsed_args.pretrained_model_name_or_path
+            or parsed_args.template_model_name
+            or parsed_args.resume_from_checkpoint
+            or parsed_args.model_config):
+        parser.error("One of --pretrained_model_name_or_path, --template_model_name, "
+                     "--resume_from_checkpoint or --model_config must be provided.")
 
     if parsed_args.save_config_file is not None:
         save_args_to_yaml(parsed_args, parsed_args.save_config_file)

@@ -5,8 +5,8 @@ os.environ['TORCH_NCCL_BLOCKING_WAIT'] = '1'
 os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
 
 from utils import (print_if_main_process, is_main_process, deep_update_config,
-                   parse_key_value_overrides, load_config_overrides,
-                   load_optuna_model_config_space, validate_config_keys)
+                   parse_key_value_overrides,
+                   load_optuna_model_config_space)
 
 print("Main process:", is_main_process)
 print("Local rank:", os.environ.get("LOCAL_RANK", -1))
@@ -105,29 +105,41 @@ args.dtype = (
     else torch.float32
 )
 
-# Load the model config overrides (from --model_config file and --model_config_overrides CLI pairs)
+# Model config overrides: inline CLI key=value pairs (--model_config_overrides).
+# --model_config itself is a full JSON config loaded later via AutoConfig
+# (see build_model_config), not a dict of overrides.
 model_config_overrides = {}
-if args.model_config:
-    print_if_main_process(f"Loading model config overrides from {args.model_config}...")
-    loaded = load_config_overrides(args.model_config)
-    if not isinstance(loaded, dict):
-        raise ValueError(f"Model config file {args.model_config} must contain a mapping of config keys to values")
-    model_config_overrides.update(loaded)
 if args.model_config_overrides:
     model_config_overrides.update(parse_key_value_overrides(args.model_config_overrides))
-if model_config_overrides and args.pretrained_model_name_or_path:
-    raise ValueError(
-        "--model_config/--model_config_overrides can only be used with --template_model_name, "
-        "not with --pretrained_model_name_or_path (overriding the architecture of a pretrained checkpoint would break it)."
-    )
+
+# --model_config is a full config and cannot be combined with a pretrained
+# checkpoint (the architecture must match the checkpoint) or with a template
+# (it would be ambiguous which one defines the architecture; use
+# --tokenizer_name_or_path for the tokenizer instead).
+if args.model_config:
+    if args.pretrained_model_name_or_path:
+        raise ValueError(
+            "--model_config cannot be combined with --pretrained_model_name_or_path "
+            "(the architecture of a pretrained checkpoint must match its config)."
+        )
+    if args.template_model_name:
+        raise ValueError(
+            "--model_config cannot be combined with --template_model_name "
+            "(the config file is the single source of truth for the architecture). "
+            "Use --tokenizer_name_or_path to supply the tokenizer."
+        )
+    if not args.tokenizer_name_or_path:
+        raise ValueError(
+            "--model_config without --template_model_name requires --tokenizer_name_or_path."
+        )
 
 # Load the Optuna search space over model config keys (if enabled)
 optuna_model_config_space = {}
 if args.opt_model_config:
     if not args.run_hyperparameter_search:
         raise ValueError("--opt_model_config can only be used together with --run_hyperparameter_search")
-    if not args.template_model_name:
-        raise ValueError("--opt_model_config requires --template_model_name")
+    if not (args.template_model_name or args.model_config):
+        raise ValueError("--opt_model_config requires --template_model_name or --model_config")
     optuna_model_config_space = load_optuna_model_config_space(args.opt_model_config)
     print_if_main_process(f"Optuna model config search space: {optuna_model_config_space}")
 
@@ -317,6 +329,58 @@ def tokenizer_init(model_name_or_path: str) -> AutoTokenizer:
     return tokenizer
 
 
+# Build the model config (architecture). The base is either --model_config — a full
+# JSON config (an HF model name, a directory with config.json, or a config file
+# path, the same three forms generate_model_config.py accepts) — or, when no
+# --model_config is given, the template model's config. The training-time base
+# values, the user's inline overrides, the Optuna trial values and the context
+# length are applied on top, and the result is ready for
+# AutoModelForCausalLM.from_config().
+def build_model_config(trial: optuna.Trial | None = None):
+    global tokenizer
+
+    if args.model_config:
+        print_if_main_process(f"Loading model config from {args.model_config}...")
+        model_config = AutoConfig.from_pretrained(args.model_config, use_kernels=True)
+    else:
+        # TODO: Experiment with initialising the input embeddings from another model. Inspired by "Let Me Grok for You: Accelerating Grokking via Embedding Transfer from a Weaker Model", Xu et al (2025). arXiv:2504.13292v1 [cs.LG] 17 Apr 2025
+        # Load the template model's config, then deep-merge overrides onto it
+        model_config = AutoConfig.from_pretrained(args.template_model_name, use_kernels=True)
+
+    # Base values that were previously passed as from_pretrained kwargs
+    model_config.dtype = args.dtype
+    model_config.use_cache = False if args.gradient_checkpointing else True
+    model_config.pad_token_id = tokenizer.pad_token_id if tokenizer is not None else None
+    if hasattr(model_config, "sliding_window"):
+        model_config.sliding_window = None
+
+    # Apply the user's inline overrides (--model_config_overrides), deep-merged
+    if model_config_overrides:
+        deep_update_config(model_config, model_config_overrides)
+
+    # Apply the trial's suggested values for any model config keys in the search space
+    if trial is not None:
+        trial_overrides = {key: value for key, value in trial.params.items() if key in optuna_model_config_space}
+        if "dtype" in trial_overrides:
+            # Convert string dtype names to torch dtypes
+            dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
+            trial_overrides["dtype"] = dtype_map.get(trial_overrides["dtype"], trial_overrides["dtype"])
+        if trial_overrides:
+            deep_update_config(model_config, trial_overrides)
+
+    # Apply context length last so it wins over any override, on the top level
+    # and on any sub-config that defines max_position_embeddings (e.g. text_config)
+    if args.context_length is not None:
+        from transformers import PretrainedConfig
+        if hasattr(model_config, "max_position_embeddings"):
+            model_config.max_position_embeddings = args.context_length
+        for value in vars(model_config).values():
+            if isinstance(value, PretrainedConfig) and hasattr(value, "max_position_embeddings"):
+                value.max_position_embeddings = args.context_length
+
+    return model_config
+
+
 # Initialize the model
 def model_init(trial: optuna.Trial | None=None) -> PreTrainedModel:
     global tokenizer
@@ -344,48 +408,9 @@ def model_init(trial: optuna.Trial | None=None) -> PreTrainedModel:
             use_kernels=True,
             **model_kwargs,
         )
-    elif args.template_model_name:
-        # TODO: Experiment with initialising the input embeddings from another model. Inspired by "Let Me Grok for You: Accelerating Grokking via Embedding Transfer from a Weaker Model", Xu et al (2025). arXiv:2504.13292v1 [cs.LG] 17 Apr 2025
-        # Load the template model's config, then deep-merge overrides onto it
-        config_kwargs = {}
-        if args.flash_attn:
-            config_kwargs["attn_implementation"] = "kernels-community/flash-attn2"
-        model_config = AutoConfig.from_pretrained(args.template_model_name, use_kernels=True, **config_kwargs)
-
-        # Base values that were previously passed as from_pretrained kwargs
-        model_config.dtype = args.dtype
-        model_config.use_cache = False if args.gradient_checkpointing else True
-        model_config.pad_token_id = tokenizer.pad_token_id if tokenizer is not None else None
-        if hasattr(model_config, "sliding_window"):
-            model_config.sliding_window = None
-
-        # Apply the user's model config overrides (file + CLI), deep-merged
-        if model_config_overrides:
-            validate_config_keys(model_config, model_config_overrides, source="--model_config overrides")
-            deep_update_config(model_config, model_config_overrides)
-
-        # Apply the trial's suggested values for any model config keys in the search space
-        if trial is not None:
-            trial_overrides = {key: value for key, value in trial.params.items() if key in optuna_model_config_space}
-            if "dtype" in trial_overrides:
-                # Convert string dtype names to torch dtypes
-                dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
-                trial_overrides["dtype"] = dtype_map.get(trial_overrides["dtype"], trial_overrides["dtype"])
-            if trial_overrides:
-                validate_config_keys(model_config, trial_overrides, source="--opt_model_config search space")
-                deep_update_config(model_config, trial_overrides)
-
-        # Apply context length last so it wins over any override, on the top level
-        # and on any sub-config that defines max_position_embeddings (e.g. text_config)
-        if args.context_length is not None:
-            from transformers import PretrainedConfig
-            if hasattr(model_config, "max_position_embeddings"):
-                model_config.max_position_embeddings = args.context_length
-            for value in vars(model_config).values():
-                if isinstance(value, PretrainedConfig) and hasattr(value, "max_position_embeddings"):
-                    value.max_position_embeddings = args.context_length
-
-        model = AutoModelForCausalLM.from_config(model_config)
+    elif args.template_model_name or args.model_config:
+        model_config = build_model_config(trial)
+        model = AutoModelForCausalLM.from_config(model_config, **model_kwargs)
 
     # Move the model to the device
     model = model.to(device)
