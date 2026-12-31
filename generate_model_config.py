@@ -139,24 +139,44 @@ def _resolve_config(class_name: str | None, from_model: str | None):
     """
     Resolve a source config object, mirroring main()'s CLI logic:
     --from_model (HF name, a dir with config.json, or a config file path) wins
-    over the config class name. Returns a live PreTrainedConfig.
+    over the config class name. Returns (config, note): a live PreTrainedConfig
+    and a short human-readable note (or None) when the resolution involved a
+    substitution the caller should surface, e.g. a model class name resolving
+    to its `config_class` instead. Each caller displays the note in its own
+    medium (CLI: stdout, webui: markdown).
     Raises ValueError with a message suitable for the CLI or the webui.
     """
+    from transformers import PreTrainedConfig, PreTrainedModel
     class_name = (class_name or "").strip()
     from_model = (from_model or "").strip()
     if from_model:
         from transformers import AutoConfig
         try:
-            return AutoConfig.from_pretrained(from_model)
+            return AutoConfig.from_pretrained(from_model), None
         except Exception as e:
             raise ValueError(f"Could not load config for '{from_model}': {e}") from e
     if not class_name:
         raise ValueError("Provide a config class name or an HF model name/path.")
     from pydoc import locate
-    config_class = locate(f"transformers.{class_name}")
-    if not config_class or not inspect.isclass(config_class):
-        raise ValueError(f"Config class '{class_name}' not found in transformers.")
-    return config_class()
+    cls = locate(f"transformers.{class_name}")
+    if not cls or not inspect.isclass(cls):
+        raise ValueError(f"Class '{class_name}' not found in transformers.")
+    if issubclass(cls, PreTrainedConfig):
+        return cls(), None
+    if issubclass(cls, PreTrainedModel):
+        config_class = getattr(cls, "config_class", None)
+        if not (inspect.isclass(config_class) and issubclass(config_class, PreTrainedConfig)):
+            raise ValueError(
+                f"'{class_name}' is a model class but does not declare a usable "
+                f"config_class (a PreTrainedConfig subclass)."
+            )
+        note = (f"'{class_name}' is a model class; "
+                f"using its config class {config_class.__name__}.")
+        return config_class(), note
+    raise ValueError(
+        f"'{class_name}' is neither a config class (a PreTrainedConfig subclass) "
+        f"nor a model class (a PreTrainedModel subclass)."
+    )
 
 
 def _known_keys(config) -> set:
@@ -541,9 +561,10 @@ def _on_verify(class_name, from_model, file_path, pasted):
     if bool(file_path) == bool(pasted):
         raise gr.Error("Provide exactly one of: a config file path, or pasted JSON contents.")
     try:
-        config = _resolve_config(class_name, from_model)
+        config, note = _resolve_config(class_name, from_model)
     except ValueError as e:
         return f"✗ {e}"
+    prefix = f"⚠️ **Note:** {note}\n" if note else ""
     if file_path:
         # Constrain to the server's working directory (computed server-side,
         # never sent to the client) so the UI can't read files elsewhere.
@@ -564,7 +585,7 @@ def _on_verify(class_name, from_model, file_path, pasted):
             return f"✗ Could not parse pasted contents as JSON: {e}"
         source = "pasted contents"
     try:
-        return _check_config_dict(config, config_dict, source=source)
+        return prefix + _check_config_dict(config, config_dict, source=source)
     except ValueError as e:
         return f"✗ Verification failed: {e}"
 
@@ -603,13 +624,15 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                         gr.Markdown("Enter a config class name or an HF model name/path, then click **Load config**.")
                         return
                     try:
-                        config = _resolve_config(class_name, from_model)
+                        config, note = _resolve_config(class_name, from_model)
                     except Exception as e:
                         gr.Markdown(f"✗ {e}")
                         return
                     docs = get_param_docs(getattr(config, "__doc__", None) or "")
                     hints = _field_hints(config)
                     leaves = []
+                    if note:
+                        gr.Markdown(f"⚠️ **Note:** {note}")
                     gr.Markdown(
                         f"Loaded **{type(config).__name__}** (model_type: `{config.model_type}`). "
                         "Fields that differ from their class default are shown filled in; "
@@ -742,10 +765,12 @@ def main():
         return
 
     try:
-        config = _resolve_config(args.config_class, args.from_model)
+        config, note = _resolve_config(args.config_class, args.from_model)
     except ValueError as e:
         print(f"Error: {e}")
         sys.exit(1)
+    if note:
+        print(f"Note: {note}")
     if args.from_model:
         print(f"Loaded config for model '{args.from_model}' (model_type: {config.model_type})")
 
