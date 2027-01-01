@@ -1,0 +1,65 @@
+# Smoke-test config for the hyperparameter-search path.
+#
+# Exercises the full optuna flow on the tiny (11M) model so it stays cheap on a
+# single GPU: 3 trials, 4 steps each, optimising the learning rate and one
+# model-config key (num_hidden_layers) to confirm per-trial model re-init and the
+# fused-LM-head re-application both work.
+#
+# Run (RTX 3060, do not pass --gpu_devices 1):
+#   CUDA_VISIBLE_DEVICES=0 uv run linguaforge.py --config_file configs/config_search_smoke.yaml
+#
+# It reuses the cached fineweb-edu sample-10BT dataset (same dataset/config as
+# config_tiny_test.yaml), so it does NOT re-tokenise.
+#
+# Base settings mirror configs/config_tiny_test.yaml.
+
+# Project and run
+project_name: linguaforge-test
+run_name: search-smoke
+
+# Dataset
+dataset_name_or_path: HuggingFaceFW/fineweb-edu
+dataset_config: sample-10BT
+dataset_packing: true
+dataset_size_eval: 100
+dataset_size_train: 100
+dataset_train_split_name: train
+num_train_steps: 4
+
+# Model
+tokenizer_name_or_path: nomadicsynth/neon-360-0.1
+model_config: ./model_configs/neon-360-tiny.json
+dtype: bfloat16
+
+# Context and batch
+context_length: 512
+per_device_eval_batch_size: 1
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 2
+
+# Logging, Saving and Evaluation
+logging_steps: 1
+logging_strategy: steps
+include_num_input_tokens_seen: true
+save_strategy: no
+eval_strategy: no
+eval_on_start: false
+wandb: false
+
+optimizer: grokadamw
+flash_attn: true
+activation_checkpointing: false
+num_cpus: 2
+
+learning_rate: 1e-4
+lr_scheduler_type: cosine
+
+# Hyperparameter search
+run_hyperparameter_search: true
+n_trials: 3
+study_name: smoke-test
+opt_lr: true
+# --lr_range takes 2 values; the YAML loader splits the comma/space-separated
+# string into `--lr_range <low> <high>` (see arg_parser.py).
+lr_range: 1e-5,1e-3
+opt_model_config: model_configs/opt_model_config_smoke.yaml

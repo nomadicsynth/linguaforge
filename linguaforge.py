@@ -5,8 +5,8 @@ os.environ['TORCH_NCCL_BLOCKING_WAIT'] = '1'
 os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
 
 from utils import (print_if_main_process, is_main_process, deep_update_config,
-                   parse_key_value_overrides, load_config_overrides,
-                   load_optuna_model_config_space, validate_config_keys)
+                   parse_key_value_overrides,
+                   load_optuna_model_config_space)
 
 print("Main process:", is_main_process)
 print("Local rank:", os.environ.get("LOCAL_RANK", -1))
@@ -105,29 +105,41 @@ args.dtype = (
     else torch.float32
 )
 
-# Load the model config overrides (from --model_config file and --model_config_overrides CLI pairs)
+# Model config overrides: inline CLI key=value pairs (--model_config_overrides).
+# --model_config itself is a full JSON config loaded later via AutoConfig
+# (see build_model_config), not a dict of overrides.
 model_config_overrides = {}
-if args.model_config:
-    print_if_main_process(f"Loading model config overrides from {args.model_config}...")
-    loaded = load_config_overrides(args.model_config)
-    if not isinstance(loaded, dict):
-        raise ValueError(f"Model config file {args.model_config} must contain a mapping of config keys to values")
-    model_config_overrides.update(loaded)
 if args.model_config_overrides:
     model_config_overrides.update(parse_key_value_overrides(args.model_config_overrides))
-if model_config_overrides and args.pretrained_model_name_or_path:
-    raise ValueError(
-        "--model_config/--model_config_overrides can only be used with --template_model_name, "
-        "not with --pretrained_model_name_or_path (overriding the architecture of a pretrained checkpoint would break it)."
-    )
+
+# --model_config is a full config and cannot be combined with a pretrained
+# checkpoint (the architecture must match the checkpoint) or with a template
+# (it would be ambiguous which one defines the architecture; use
+# --tokenizer_name_or_path for the tokenizer instead).
+if args.model_config:
+    if args.pretrained_model_name_or_path:
+        raise ValueError(
+            "--model_config cannot be combined with --pretrained_model_name_or_path "
+            "(the architecture of a pretrained checkpoint must match its config)."
+        )
+    if args.template_model_name:
+        raise ValueError(
+            "--model_config cannot be combined with --template_model_name "
+            "(the config file is the single source of truth for the architecture). "
+            "Use --tokenizer_name_or_path to supply the tokenizer."
+        )
+    if not args.tokenizer_name_or_path:
+        raise ValueError(
+            "--model_config without --template_model_name requires --tokenizer_name_or_path."
+        )
 
 # Load the Optuna search space over model config keys (if enabled)
 optuna_model_config_space = {}
 if args.opt_model_config:
     if not args.run_hyperparameter_search:
         raise ValueError("--opt_model_config can only be used together with --run_hyperparameter_search")
-    if not args.template_model_name:
-        raise ValueError("--opt_model_config requires --template_model_name")
+    if not (args.template_model_name or args.model_config):
+        raise ValueError("--opt_model_config requires --template_model_name or --model_config")
     optuna_model_config_space = load_optuna_model_config_space(args.opt_model_config)
     print_if_main_process(f"Optuna model config search space: {optuna_model_config_space}")
 
@@ -317,6 +329,65 @@ def tokenizer_init(model_name_or_path: str) -> AutoTokenizer:
     return tokenizer
 
 
+# Build the model config (architecture). The base is either --model_config — a full
+# JSON config (an HF model name, a directory with config.json, or a config file
+# path, the same three forms generate_model_config.py accepts) — or, when no
+# --model_config is given, the template model's config. The training-time base
+# values, the user's inline overrides, the Optuna trial values and the context
+# length are applied on top, and the result is ready for
+# AutoModelForCausalLM.from_config().
+def build_model_config(trial: optuna.Trial | None = None):
+    global tokenizer
+
+    model_kwargs = {}
+    if args.activation_checkpointing:
+        model_kwargs.update({"use_cache": False})
+    if tokenizer:
+        model_kwargs.update({"pad_token_id": tokenizer.pad_token_id})
+    if args.dtype:
+        model_kwargs.update({"dtype": args.dtype})
+
+    if args.model_config:
+        print_if_main_process(f"Loading model config from {args.model_config}...")
+        config_source = args.model_config
+    else:
+        # TODO: Experiment with initialising the input embeddings from another model. Inspired by "Let Me Grok for You: Accelerating Grokking via Embedding Transfer from a Weaker Model", Xu et al (2025). arXiv:2504.13292v1 [cs.LG] 17 Apr 2025
+        print_if_main_process(f"Loading model config from template model {args.template_model_name}...")
+        config_source = args.template_model_name
+
+    model_config, unused_kwargs = AutoConfig.from_pretrained(config_source, return_unused_kwargs=True, **model_kwargs)
+
+    # If any unused kwargs remain, raise an error. This may indicate a typo or misconfiguration in the config file or command line.
+    if unused_kwargs:
+        raise ValueError(f"Unused kwargs when loading model config from {config_source}: {unused_kwargs}. This may indicate a typo or misconfiguration in the config file or command line.")
+
+    # Apply the user's inline overrides (--model_config_overrides), deep-merged
+    if model_config_overrides:
+        deep_update_config(model_config, model_config_overrides)
+
+    # Apply the trial's suggested values for any model config keys in the search space
+    if trial is not None:
+        trial_overrides = {key: value for key, value in trial.params.items() if key in optuna_model_config_space}
+        if "dtype" in trial_overrides:
+            # Convert string dtype names to torch dtypes
+            dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
+            trial_overrides["dtype"] = dtype_map.get(trial_overrides["dtype"], trial_overrides["dtype"])
+        if trial_overrides:
+            deep_update_config(model_config, trial_overrides)
+
+    # Apply context length last so it wins over any override, on the top level
+    # and on any sub-config that defines max_position_embeddings (e.g. text_config)
+    if args.context_length is not None:
+        from transformers import PretrainedConfig
+        if hasattr(model_config, "max_position_embeddings"):
+            model_config.max_position_embeddings = args.context_length
+        for value in vars(model_config).values():
+            if isinstance(value, PretrainedConfig) and hasattr(value, "max_position_embeddings"):
+                value.max_position_embeddings = args.context_length
+
+    return model_config
+
+
 # Initialize the model
 def model_init(trial: optuna.Trial | None=None) -> PreTrainedModel:
     global tokenizer
@@ -328,6 +399,7 @@ def model_init(trial: optuna.Trial | None=None) -> PreTrainedModel:
 
     print_if_main_process("Initialising the model...")
 
+    ## TODO: Seems like a sketchy claim. probably not true. training **should** work fine in float16.
     if args.dtype == torch.float16:
         print_if_main_process("Can't train in float16. Switching to float32")
         args.dtype = torch.float32
@@ -339,53 +411,18 @@ def model_init(trial: optuna.Trial | None=None) -> PreTrainedModel:
 
     # If a pretrained model is provided, load it
     if args.pretrained_model_name_or_path:
+        model_kwargs.update({"use_kernels":args.use_kernels})
         model = AutoModelForCausalLM.from_pretrained(
             args.pretrained_model_name_or_path,
-            use_kernels=True,
             **model_kwargs,
         )
-    elif args.template_model_name:
-        # TODO: Experiment with initialising the input embeddings from another model. Inspired by "Let Me Grok for You: Accelerating Grokking via Embedding Transfer from a Weaker Model", Xu et al (2025). arXiv:2504.13292v1 [cs.LG] 17 Apr 2025
-        # Load the template model's config, then deep-merge overrides onto it
-        config_kwargs = {}
-        if args.flash_attn:
-            config_kwargs["attn_implementation"] = "kernels-community/flash-attn2"
-        model_config = AutoConfig.from_pretrained(args.template_model_name, use_kernels=True, **config_kwargs)
-
-        # Base values that were previously passed as from_pretrained kwargs
-        model_config.dtype = args.dtype
-        model_config.use_cache = False if args.gradient_checkpointing else True
-        model_config.pad_token_id = tokenizer.pad_token_id if tokenizer is not None else None
-        if hasattr(model_config, "sliding_window"):
-            model_config.sliding_window = None
-
-        # Apply the user's model config overrides (file + CLI), deep-merged
-        if model_config_overrides:
-            validate_config_keys(model_config, model_config_overrides, source="--model_config overrides")
-            deep_update_config(model_config, model_config_overrides)
-
-        # Apply the trial's suggested values for any model config keys in the search space
-        if trial is not None:
-            trial_overrides = {key: value for key, value in trial.params.items() if key in optuna_model_config_space}
-            if "dtype" in trial_overrides:
-                # Convert string dtype names to torch dtypes
-                dtype_map = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
-                trial_overrides["dtype"] = dtype_map.get(trial_overrides["dtype"], trial_overrides["dtype"])
-            if trial_overrides:
-                validate_config_keys(model_config, trial_overrides, source="--opt_model_config search space")
-                deep_update_config(model_config, trial_overrides)
-
-        # Apply context length last so it wins over any override, on the top level
-        # and on any sub-config that defines max_position_embeddings (e.g. text_config)
-        if args.context_length is not None:
-            from transformers import PretrainedConfig
-            if hasattr(model_config, "max_position_embeddings"):
-                model_config.max_position_embeddings = args.context_length
-            for value in vars(model_config).values():
-                if isinstance(value, PretrainedConfig) and hasattr(value, "max_position_embeddings"):
-                    value.max_position_embeddings = args.context_length
-
-        model = AutoModelForCausalLM.from_config(model_config)
+    elif args.template_model_name or args.model_config:
+        model_config = build_model_config(trial)
+        model = AutoModelForCausalLM.from_config(model_config, **model_kwargs)
+        if args.use_kernels:
+            model.set_use_kernels(True)
+        else:
+            model.set_use_kernels(False)
 
     # Move the model to the device
     model = model.to(device)
@@ -403,6 +440,19 @@ def model_init(trial: optuna.Trial | None=None) -> PreTrainedModel:
     # Print the model configuration
     print_if_main_process(f"Model configuration: {model.config.to_dict()}")
 
+    return model
+
+
+# transformers re-initialises the model via `model_init` at the start of every
+# train() call, and again for each hyperparameter-search trial. TRL's SFTTrainer
+# only applies its fused LM head to the model instance it is given in __init__,
+# so every model built here must get the fused head applied too — otherwise
+# compute_loss would run a stock forward and fail with "no attribute
+# 'log_probs'".
+def model_init_for_trial(trial: optuna.Trial | None = None) -> PreTrainedModel:
+    from trl.trainer.utils import add_fused_lm_head
+    model = model_init(trial)
+    add_fused_lm_head(model, outputs=("log_probs", "entropy", "is_top1"))
     return model
 
 
@@ -563,7 +613,6 @@ tokenizer = None
 if args.resume_from_checkpoint:
     sfttrainer_args["model"] = f"{results_dir}/{args.resume_from_checkpoint}"
 else:
-    sfttrainer_args["model_init"] = model_init
     # Tokenizer setup
     if args.pretrained_model_name_or_path:
         # Load the tokenizer from the pretrained model
@@ -575,7 +624,14 @@ else:
         sfttrainer_args.update({"processing_class": tokenizer})
 
 if args.tokenizer_name_or_path:
-    sfttrainer_args["processing_class"] = tokenizer_init(args.tokenizer_name_or_path)
+    tokenizer = tokenizer_init(args.tokenizer_name_or_path)
+    sfttrainer_args["processing_class"] = tokenizer
+
+if not args.resume_from_checkpoint:
+    # TRL 1.20.0 removed the `model_init` argument: pass a built model. Built
+    # only now that the tokenizer exists (model_init resizes embeddings to it).
+    # The trainer applies its fused LM head to this instance in __init__.
+    sfttrainer_args["model"] = model_init()
 
 training_args = SFTConfig(
     num_train_epochs=args.num_train_epochs,
@@ -584,7 +640,7 @@ training_args = SFTConfig(
     per_device_train_batch_size=args.per_device_train_batch_size,
     per_device_eval_batch_size=args.per_device_eval_batch_size,
     gradient_accumulation_steps=args.gradient_accumulation_steps,
-    gradient_checkpointing=args.gradient_checkpointing,
+    activation_checkpointing=args.activation_checkpointing,
     max_grad_norm=args.max_grad_norm,
     warmup_steps=args.warmup_ratio if args.warmup_ratio > 0 else args.warmup_steps,
     save_total_limit=args.save_total_limit,
@@ -615,26 +671,25 @@ training_args = SFTConfig(
     include_num_input_tokens_seen=True,
     eval_on_start=args.eval_on_start,
     include_for_metrics=["inputs"],
-    use_liger_kernel=args.liger_kernel,
     **training_kwargs
 )
 
-class SFTTrainerWithModelInit(SFTTrainer):
-    def __init__(self, model=None, model_init=None, **kwargs):
-        if model_init is not None and model is None:
-            model = model_init()
-        assert model is not None, "Either model or model_init must be provided"
-        super().__init__(model=model, **kwargs)
-        self.model_init = model_init
-
-# Initialize the trainer
-trainer = SFTTrainerWithModelInit(
+# Initialize the trainer. TRL 1.20.0 takes a built model (see above); the
+# `model_init` constructor argument was removed from SFTTrainer, so there is no
+# subclass shim.
+trainer = SFTTrainer(
     args=training_args,
     train_dataset=dataset["train"],
     eval_dataset=dataset["validation"] if "validation" in dataset else None,
-    compute_metrics=compute_metrics if args.liger_kernel else None,
     **sfttrainer_args
 )
+
+if args.run_hyperparameter_search:
+    # For hyperparameter search, point the trainer's model_init at the
+    # per-trial builder. transformers re-inits the model from it on every
+    # train() call (per trial); model_init_for_trial re-applies the fused LM
+    # head so compute_loss's fused path works on the fresh model.
+    trainer.model_init = model_init_for_trial
 
 # If early stopping is enabled, add the callback
 if args.early_stopping:
@@ -800,6 +855,13 @@ def run_study():
     }
 
     # Set up the pruner
+    # TODO: Pruning is currently inert. The pruner reads trial.intermediate_values /
+    # trial.last_step, but nothing ever reports intermediate values: OptunaPruningCallback
+    # (see OptunaPruningCallback.py) is never registered with the trainer, so trial.report()
+    # is never called, trial.last_step stays None, and prune() always returns False. To make
+    # pruning actually work, the callback (which needs the live per-trial optuna.Trial) must be
+    # wired in around the per-trial train() call. Note also that prune() would KeyError on
+    # trial.intermediate_values[step] if last_step were not a reported step, so guard that too.
     class CustomPruner(optuna.pruners.BasePruner):
         def __init__(self, n_warmup_steps: int=500):
             self.n_warmup_steps = n_warmup_steps
@@ -855,8 +917,11 @@ def run_study():
             json.dump(best_run, f, indent=4)
         print_if_main_process(f"Best run saved to {best_run_path}")
 
-        # Save the best model
-        best_model_path = save_model(results_dir)
+        # No model is saved: the optuna search frees trainer.model after every trial
+        # (accelerate's release_memory sets it to None), so the trained best model no
+        # longer exists in memory. Only the best run's hyperparameters (best_run.json)
+        # and the visualisations are kept. To train with the best hyperparameters, re-run
+        # linguaforge.py with those values set explicitly.
 
         # Print the best run
         print_if_main_process("Best run:")
@@ -867,7 +932,6 @@ def run_study():
         print_if_main_process("Best run saved to:", best_run_path)
         print_if_main_process("Study saved to:", study_db_path)
         print_if_main_process("Visualizations saved to:", vis_dir)
-        print_if_main_process("Best model saved to:", best_model_path)
         print_if_main_process("Logs saved to:", f"{results_dir}/logs/")
         print_if_main_process()
         print_if_main_process("To view the training logs, run the following command:")

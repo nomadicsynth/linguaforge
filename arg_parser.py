@@ -49,16 +49,18 @@ def setup_arg_parser():
     parser.add_argument("--gpu_devices", type=str, default="0", help="GPU devices to use")
 
     # Model
-    model_name_group = parser.add_mutually_exclusive_group(required=True)
+    model_name_group = parser.add_mutually_exclusive_group(required=False)
     model_name_group.add_argument("--pretrained_model_name_or_path", type=str, help="Name or path of the pretrained model")
-    model_name_group.add_argument("--template_model_name", type=str, help="Template model name")
+    model_name_group.add_argument("--template_model_name", type=str, help="Template model name. Used as the config base when no --model_config is given; also the tokenizer source unless --tokenizer_name_or_path is set.")
     model_name_group.add_argument("--resume_from_checkpoint", type=str, help="Path to the checkpoint to resume training from")
 
     parser.add_argument("--context_length", type=int, default=None, help="Maximum sequence length")
-    parser.add_argument("--model_config", type=str, default=None, help="Path to a YAML/JSON file with a partial or full model config dict. Deep-merged onto the template model's config (keys may use dot paths for nested sub-configs, e.g. text_config.num_hidden_layers).")
+    parser.add_argument("--model_config", type=str, default=None, help="Path to a JSON model config file (an HF model name, a directory with config.json, or a config file path) — the single source of truth for the model architecture. Loaded with AutoConfig.from_pretrained. Cannot be combined with --pretrained_model_name_or_path or --template_model_name; set --tokenizer_name_or_path in that case.")
     parser.add_argument("--model_config_overrides", type=str, nargs="+", default=None, help="Inline model config overrides as key=value pairs (values parsed as JSON where possible), deep-merged after --model_config. Dot paths allowed, e.g. 'num_hidden_layers=8' or 'text_config.num_attention_heads=16'.")
     parser.add_argument("--init_embeddings_from_model", type=str, default=None, help="Path to a model to initialize the embeddings from")
-    parser.add_argument("--flash_attn", action="store_true", help="Use Flash Attention")
+    parser.add_argument("--flash_attn", action="store_true", help="Use Flash Attention from the Kernels library (kernels-community/flash-attn2)")
+    parser.add_argument("--use_kernels", action="store_true", default=True, help="Use layer kernels from the Kernels library (kernels-community/kernels). Default is True. Use --no_use_kernels to disable.")
+    parser.add_argument("--no_use_kernels", action="store_false", dest="use_kernels", help="Do not use layer kernels from the Kernels library (kernels-community/kernels)")
 
     # Dataset
     parser.add_argument("--dataset_name_or_path", type=str, default=None, required=True, help="Name of the dataset to use")
@@ -81,7 +83,7 @@ def setup_arg_parser():
     parser.add_argument("--dataset_cache_path", type=str, default=None, help="Path to save the prepared dataset cache")
 
     # Tokenization
-    parser.add_argument("--tokenizer_name_or_path", type=str, default=None, help="Name or path of the tokeniser")
+    parser.add_argument("--tokenizer_name_or_path", type=str, default=None, help="Name or path of the tokeniser. Required when --model_config is used without --template_model_name/--pretrained_model_name_or_path.")
     parser.add_argument("--additional_special_tokens", type=str, nargs="+",
                         default=None, help="Additional special tokens to add to the tokenizer")
     parser.add_argument("--chat_template", type=str, default=None, help="Chat template for chatbot training")
@@ -90,9 +92,9 @@ def setup_arg_parser():
     # Training
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
     parser.add_argument("--model_init_seed", type=int, default=None, help="Random seed for model initialization only")
-    parser.add_argument("--dtype", type=str, default="bfloat16",
+    parser.add_argument("--dtype", type=str, default=None,
                         help="Data type to use for the model",
-                        choices=["float16", "bfloat16", "float32"])
+                        choices=["float16", "bfloat16", "float32", None])
     parser.add_argument("--learning_rate", type=float, default=1e-4, help="Learning rate for the model")
     parser.add_argument("--lr_scheduler_type", type=str, default="linear",
         choices=[
@@ -125,7 +127,12 @@ def setup_arg_parser():
     parser.add_argument("--warmup_steps", type=int, default=0, help="Number of warmup steps")
     parser.add_argument("--weight_decay", type=float, default=0.0, help="Weight decay for the AdamW optimizer")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Maximum gradient norm")
-    parser.add_argument("--gradient_checkpointing", action="store_true", help="Enable gradient checkpointing")
+    parser.add_argument(
+        "--gradient_checkpointing", "--activation_checkpointing",
+        action="store_true",
+        dest="activation_checkpointing",
+        help="Enable activation (gradient) checkpointing (--gradient_checkpointing is deprecated. use --activation_checkpointing)"
+    )
     parser.add_argument(
         "--optimizer",
         type=str,
@@ -146,7 +153,6 @@ def setup_arg_parser():
     parser.add_argument("--torch_compile", action="store_true", help="Enable torch.compile")
     parser.add_argument("--torch_compile_backend", type=str, default="inductor", choices=["inductor", "cudagraphs", "ipex", "hpu_backend", "neuron"], help="Backend for torch.compile")
     parser.add_argument("--torch_compile_mode", type=str, default="default", choices=["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"], help="Mode for torch.compile")
-    parser.add_argument("--liger_kernel", action="store_true", help="Use Liger kernels - Efficient Triton Kernels for LLM Training")
 
     # Logging
     parser.add_argument("--wandb", action="store_true", help="Enable logging to Weights & Biases")
@@ -197,7 +203,10 @@ def parse_args(args=None, namespace=None):
     parser = setup_arg_parser()
 
     if args is None:
-        args = sys.argv.copy()
+        # Drop sys.argv[0] (the script name) — previously it was only stripped in
+        # the --config_file branch, so any invocation without --config_file failed
+        # with "unrecognized arguments: <script name>".
+        args = sys.argv[1:]
 
     # If a config file is specified, load it
     if "--config_file" in args:
@@ -219,12 +228,28 @@ def parse_args(args=None, namespace=None):
                 for item in value:
                     new_args.append(f"--{key}={item}")
             else:
-                new_args.append(f"--{key}={value}")
+                # A string may hold several values (comma- or space-separated)
+                # for nargs=2/+ arguments (e.g. lr_range: "1e-5,1e-2"). Emit
+                # the option followed by each value, so argparse sees
+                # `--lr_range 1e-5 1e-2` rather than a single `--lr_range=...`.
+                parts = str(value).replace(",", " ").split()
+                if len(parts) > 1:
+                    new_args.append(f"--{key}")
+                    new_args.extend(parts)
+                else:
+                    new_args.append(f"--{key}={value}")
 
-        new_args.extend(args[1:])  # Append the rest of the command line arguments after the config file
+        new_args.extend(args)  # Append the rest of the command line arguments after the config file
         args = new_args
 
     parsed_args = parser.parse_args(args, namespace)
+
+    if not (parsed_args.pretrained_model_name_or_path
+            or parsed_args.template_model_name
+            or parsed_args.resume_from_checkpoint
+            or parsed_args.model_config):
+        parser.error("One of --pretrained_model_name_or_path, --template_model_name, "
+                     "--resume_from_checkpoint or --model_config must be provided.")
 
     if parsed_args.save_config_file is not None:
         save_args_to_yaml(parsed_args, parsed_args.save_config_file)

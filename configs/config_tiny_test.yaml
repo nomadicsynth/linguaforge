@@ -1,0 +1,46 @@
+# Project and run
+project_name: linguaforge-test
+run_name: tiny-test
+
+# Dataset
+dataset_name_or_path: HuggingFaceFW/fineweb-edu
+dataset_config: sample-10BT
+dataset_packing: true
+dataset_size_eval: 100
+dataset_size_train: 100
+dataset_train_split_name: train
+# num_train_epochs: 1
+num_train_steps: 10
+
+# Model
+tokenizer_name_or_path: nomadicsynth/neon-360-0.1
+model_config: ./model_configs/neon-360-tiny.json
+dtype: bfloat16
+
+# Context and batch
+context_length: 512
+per_device_eval_batch_size: 1
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 2
+
+# Logging, Saving and Evaluation
+logging_steps: 1
+logging_strategy: steps
+include_num_input_tokens_seen: true
+save_strategy: no
+# save_steps: 0.125
+# save_total_limit: 3
+# eval_steps: 0.125
+eval_strategy: no
+eval_on_start: false
+wandb: false
+
+use_kernels: true
+optimizer: grokadamw
+flash_attn: true
+activation_checkpointing: false
+num_cpus: 2
+
+# warmup_steps: 0
+learning_rate: 1e-4
+lr_scheduler_type: cosine

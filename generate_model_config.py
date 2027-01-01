@@ -665,9 +665,9 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
 
                     gen_button.click(_on_generate,
                                      set(widget for _, widget, _, _ in leaves),
-                                     outputs=[gen_yaml, gen_download])
+                                     outputs=[gen_json, gen_download])
 
-                gen_yaml = gr.Code(label="Generated JSON", language="json", interactive=False,
+                gen_json = gr.Code(label="Generated JSON", language="json", interactive=False,
                                   max_lines=30)
                 gen_download = gr.DownloadButton(label="Download file")
                 with gr.Row():
@@ -693,7 +693,7 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                 ver_result = gr.Markdown()
 
         gen_save.click(_on_save,
-                       inputs=[gen_yaml, gen_save_path, gen_overwrite],
+                       inputs=[gen_json, gen_save_path, gen_overwrite],
                        outputs=[gen_save_status])
         ver_button.click(_on_verify, inputs=[ver_class, ver_model, ver_path, ver_pasted],
                          outputs=[ver_result])
@@ -797,7 +797,7 @@ def main():
         print(json_output)
         return
 
-    # Write to file (create / overwrite / rename loop, like the old YAML writer).
+    # Write to file (create / overwrite / rename loop).
     # to_json_file() writes config.to_json_string(use_diff=True) — the same
     # canonical config-file content.
     saved = False

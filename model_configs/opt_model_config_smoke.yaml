@@ -1,0 +1,11 @@
+# Search space over model-config keys for the search smoke test
+# (used by configs/config_search_smoke.yaml via --opt_model_config).
+#
+# Kept deliberately tiny: num_hidden_layers in {1, 2} on the 11M neon-360-tiny
+# base. This is enough to exercise the model-config trial path (build_model_config
+# reading trial.params) without building a meaningfully larger model.
+#
+# Format per key:
+#   <dotted.config.key>: {type: int|float|categorical, low: X, high: Y, log: bool}
+#   <dotted.config.key>: {type: categorical, choices: [...]}
+num_hidden_layers: {type: int, low: 1, high: 2}
