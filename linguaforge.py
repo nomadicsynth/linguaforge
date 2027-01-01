@@ -352,8 +352,8 @@ def build_model_config(trial: optuna.Trial | None = None):
         config_source = args.model_config
     else:
         # TODO: Experiment with initialising the input embeddings from another model. Inspired by "Let Me Grok for You: Accelerating Grokking via Embedding Transfer from a Weaker Model", Xu et al (2025). arXiv:2504.13292v1 [cs.LG] 17 Apr 2025
-        # Load the template model's config, then deep-merge overrides onto it
-        model_config = AutoConfig.from_pretrained(args.template_model_name, **model_kwargs)
+        print_if_main_process(f"Loading model config from template model {args.template_model_name}...")
+        config_source = args.template_model_name
 
     model_config, unused_kwargs = AutoConfig.from_pretrained(config_source, return_unused_kwargs=True, **model_kwargs)
 
@@ -409,10 +409,9 @@ def model_init(trial: optuna.Trial | None=None) -> PreTrainedModel:
     if args.flash_attn:
         model_kwargs.update({"attn_implementation":"kernels-community/flash-attn2"})
 
-    model_kwargs.update({"use_kernels":args.use_kernels})
-
     # If a pretrained model is provided, load it
     if args.pretrained_model_name_or_path:
+        model_kwargs.update({"use_kernels":args.use_kernels})
         model = AutoModelForCausalLM.from_pretrained(
             args.pretrained_model_name_or_path,
             **model_kwargs,
@@ -420,6 +419,10 @@ def model_init(trial: optuna.Trial | None=None) -> PreTrainedModel:
     elif args.template_model_name or args.model_config:
         model_config = build_model_config(trial)
         model = AutoModelForCausalLM.from_config(model_config, **model_kwargs)
+        if args.use_kernels:
+            model.set_use_kernels(True)
+        else:
+            model.set_use_kernels(False)
 
     # Move the model to the device
     model = model.to(device)
