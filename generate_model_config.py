@@ -523,34 +523,27 @@ def _apply_leaves(config, values: dict, leaves: list) -> None:
         _set_at(config, keys, v)
 
 
-def _on_save(json_text, path, overwrite):
-    """Write the generated JSON to a path on the server (mirrors the CLI file-write loop).
+def _on_save(json_text, config_name, overwrite):
+    """Write the generated JSON as model_configs/<config_name>.json on the server.
 
     `json_text` is the output of `config.to_json_string()` (identical to what
     `config.to_json_file(path)` would write), so this is the canonical config
-    file. The path is confined to the directory the server was started from so
-    the UI can never write (or clobber) files elsewhere on the machine.
-    The root is computed server-side — it must never be sent to the client,
-    both to avoid leaking the server's working directory and so the
-    confinement check cannot be influenced by user input.
+    file. The client supplies a config name.
     """
     import gradio as gr
-    # Fully resolve the root too, so the containment check is resolved-to-
-    # resolved (a CWD under a symlink would otherwise reject valid paths).
-    root = os.path.realpath(os.getcwd())
-    path = (path or "").strip()
-    if not path:
-        raise gr.Error("Enter an output file path.")
+    config_name = (config_name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", config_name):
+        raise gr.Error("Invalid config name. Use letters, digits, dot, dash or underscore (e.g. neon-360-84). Can't start with an underscore, dash or dot.")
     if not (json_text or "").strip():
         raise gr.Error("Generate the JSON first.")
-    target = os.path.realpath(os.path.join(root, path))
-    if not (target == root or target.startswith(root + os.sep)):
-        raise gr.Error("Paths must be relative and inside the server's current working directory.")
+    root = os.path.join(os.path.realpath(os.getcwd()), "model_configs")
+    os.makedirs(root, exist_ok=True)
+    target = os.path.join(root, config_name + ".json")
     if os.path.exists(target) and not overwrite:
-        raise gr.Error(f"File {path} already exists. Check 'overwrite' to replace it.")
+        raise gr.Error(f"File model_configs/{config_name}.json already exists. Check 'overwrite' to replace it.")
     with open(target, "w", encoding="utf-8") as f:
         f.write(json_text)
-    return f"✓ Written to: {path}"
+    return f"✓ Written to: model_configs/{config_name}.json"
 
 
 def _on_verify(class_name, from_model, file_path, pasted):
@@ -671,10 +664,11 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                                   max_lines=30)
                 gen_download = gr.DownloadButton(label="Download file")
                 with gr.Row():
-                    gen_save_path = gr.Textbox(label="Save to path (inside server CWD)", value="",
-                                               placeholder="e.g. model_configs/foo.json")
+                    gen_save_name = gr.Textbox(label="Config name", value="",
+                                               placeholder="e.g. neon-360-84 (saved as model_configs/neon-360-84.json)",
+                                               interactive=True)
                     gen_overwrite = gr.Checkbox(label="overwrite if exists", value=False)
-                    gen_save = gr.Button("Save to server path")
+                    gen_save = gr.Button("Save config")
                 gen_save_status = gr.Markdown()
 
             with gr.Tab("Verify"):
@@ -693,7 +687,7 @@ def launch_webui(preload_class: str | None = None, preload_model: str | None = N
                 ver_result = gr.Markdown()
 
         gen_save.click(_on_save,
-                       inputs=[gen_json, gen_save_path, gen_overwrite],
+                       inputs=[gen_json, gen_save_name, gen_overwrite],
                        outputs=[gen_save_status])
         ver_button.click(_on_verify, inputs=[ver_class, ver_model, ver_path, ver_pasted],
                          outputs=[ver_result])
