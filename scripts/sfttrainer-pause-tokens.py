@@ -95,7 +95,7 @@ parser.add_argument("--warmup_ratio", type=float, default=0.10,
 parser.add_argument("--warmup_steps", type=int, default=0, help="Number of warmup steps")
 parser.add_argument("--weight_decay", type=float, default=0.0434, help="Weight decay for the AdamW optimizer")
 parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Maximum gradient norm")
-parser.add_argument("--gradient_checkpointing", action="store_true", help="Enable gradient checkpointing")
+parser.add_argument("--activation_checkpointing", action="store_true", help="Enable gradient checkpointing")
 parser.add_argument("--optim", type=str, default="adamw_8bit", help="Optimizer to use")
 
 # Add the arguments for the Optuna study
@@ -177,7 +177,7 @@ warmup_ratio = args.warmup_ratio  # Ratio of the number of warmup steps to the t
 warmup_steps = args.warmup_steps  # Number of warmup steps
 weight_decay = args.weight_decay  # Weight decay for the AdamW optimizer
 max_grad_norm = args.max_grad_norm  # Maximum gradient norm
-gradient_checkpointing = args.gradient_checkpointing  # Enable gradient checkpointing
+activation_checkpointing = args.activation_checkpointing  # Enable gradient checkpointing
 # Choose the optimizer to use
 # 'adamw_hf', 'adamw_torch', 'adamw_torch_fused', 'adamw_torch_xla',
 # 'adamw_torch_npu_fused', 'adamw_apex_fused', 'adafactor', 'adamw_anyprecision',
@@ -254,7 +254,7 @@ model_config = MistralConfig(
     num_attention_heads=attention_heads,
     num_key_value_heads=1,  # Enables Multi-Query Attention (MQA)
     max_position_embeddings=context_length,
-    use_cache=False if gradient_checkpointing else True,
+    use_cache=False if activation_checkpointing else True,
     pad_token_id=tokenizer.pad_token_id,
     sliding_window=None,
     torch_dtype=dtype,
@@ -369,7 +369,7 @@ training_args = TrainingArguments(
     per_device_train_batch_size=per_device_train_batch_size,
     per_device_eval_batch_size=per_device_train_batch_size,
     gradient_accumulation_steps=gradient_accumulation_steps,
-    gradient_checkpointing=gradient_checkpointing,
+    activation_checkpointing=activation_checkpointing,
     max_grad_norm=max_grad_norm,
     warmup_ratio=warmup_ratio,
     warmup_steps=warmup_steps,
