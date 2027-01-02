@@ -1,7 +1,7 @@
 # transform_colums = ['text', 'label']
 
 
-def format_example(batch):
+def format_example(batch: dict[str, list]) -> dict[str, list]:
     if "label" not in batch:
         return batch
     

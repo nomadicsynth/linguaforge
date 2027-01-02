@@ -30,7 +30,7 @@ def prepare_dataset(
 
     Args:
         dataset: The input dataset.
-        reformat_script: Path to a Python script for reformatting the dataset.
+        transform_script: Path to a Python script for reformatting the dataset.
         split_sizes: A dictionary of split names and their sizes (int or float).
         split_priority: Order in which to process splits. Defaults to keys of split_sizes.
         shuffle: Whether to shuffle the dataset before splitting.
@@ -164,8 +164,8 @@ def _split_iterable(dataset: IterableDataset, size: int, batch_size: int, seed: 
     """Split an IterableDataset into two parts."""
     return dataset.take(size), dataset.skip(size)
 
-def reformat_dataset(dataset: Dataset | IterableDataset, reformat_script: str) -> Dataset | IterableDataset:
-    processing_module = load_processing_script(reformat_script)
+def reformat_dataset(dataset: Dataset | IterableDataset, transform_script: str) -> Dataset | IterableDataset:
+    processing_module = load_processing_script(transform_script)
     if hasattr(processing_module, 'filter_fn'):
         if isinstance(dataset, Dataset):
             len_before = len(dataset)
