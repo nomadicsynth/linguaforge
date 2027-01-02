@@ -9,7 +9,7 @@ parser.add_argument("--apply_chat_template", action="store_true", help="Apply ch
 parser.add_argument("--model_path", type=str, required=True, help="The path to the model checkpoint")
 parser.add_argument("--max_length", type=int, default=None, help="The maximum length of the generated text")
 parser.add_argument("--temperature", type=float, default=1.0, help="The temperature for sampling")
-parser.add_argument("--device", type=str, default="cpu", help="The device to run the model on")
+parser.add_argument("--device", type=str, default="cuda", help="The device to run the model on")
 args = parser.parse_args()
 
 model_path = args.model_path
@@ -25,11 +25,7 @@ tokenizer = AutoTokenizer.from_pretrained(model_path)
 streamer = TextStreamer(tokenizer)
 
 # Load the model
-model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16)
-# Switch model to inference mode
-model.eval()
-# Move model to device
-model = model.to(device)
+model = AutoModelForCausalLM.from_pretrained(model_path, dtype=torch.bfloat16).to(device)
 
 input_text = args.prompt.strip()
 
