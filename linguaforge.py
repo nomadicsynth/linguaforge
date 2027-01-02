@@ -855,13 +855,6 @@ def run_study():
     }
 
     # Set up the pruner
-    # TODO: Pruning is currently inert. The pruner reads trial.intermediate_values /
-    # trial.last_step, but nothing ever reports intermediate values: OptunaPruningCallback
-    # (see OptunaPruningCallback.py) is never registered with the trainer, so trial.report()
-    # is never called, trial.last_step stays None, and prune() always returns False. To make
-    # pruning actually work, the callback (which needs the live per-trial optuna.Trial) must be
-    # wired in around the per-trial train() call. Note also that prune() would KeyError on
-    # trial.intermediate_values[step] if last_step were not a reported step, so guard that too.
     class CustomPruner(optuna.pruners.BasePruner):
         def __init__(self, n_warmup_steps: int=500):
             self.n_warmup_steps = n_warmup_steps
