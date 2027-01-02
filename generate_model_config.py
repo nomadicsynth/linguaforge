@@ -30,13 +30,7 @@ import sys
 import tempfile
 import typing
 from collections.abc import Mapping
-
-# TODO: Remove this fallback. latest transformers versions are required anyway.
-try:
-    # transformers' own docstring parser: always matches the format @auto_docstring generates
-    from transformers.utils import parse_docstring
-except ImportError:  # older transformers without the auto_docstring export
-    parse_docstring = None
+from transformers.utils import parse_docstring
 
 
 def get_param_docs(doc: str) -> dict[str, dict]:
