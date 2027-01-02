@@ -30,7 +30,6 @@ import sys
 import tempfile
 import typing
 from collections.abc import Mapping
-
 from transformers.utils import parse_docstring
 
 
