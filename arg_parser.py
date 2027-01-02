@@ -57,7 +57,7 @@ def setup_arg_parser():
     parser.add_argument("--context_length", type=int, default=None, help="Maximum sequence length")
     parser.add_argument("--model_config", type=str, default=None, help="Path to a JSON model config file (an HF model name, a directory with config.json, or a config file path) — the single source of truth for the model architecture. Loaded with AutoConfig.from_pretrained. Cannot be combined with --pretrained_model_name_or_path or --template_model_name; set --tokenizer_name_or_path in that case.")
     parser.add_argument("--model_config_overrides", type=str, nargs="+", default=None, help="Inline model config overrides as key=value pairs (values parsed as JSON where possible), deep-merged after --model_config. Dot paths allowed, e.g. 'num_hidden_layers=8' or 'text_config.num_attention_heads=16'.")
-    parser.add_argument("--init_embeddings_from_model", type=str, default=None, help="Path to a model to initialize the embeddings from")
+    parser.add_argument("--init_embeddings_from_model", type=str, default=None, help="Path to a model to initialize the embeddings from. Currently unimplemented.")
     parser.add_argument("--flash_attn", action="store_true", help="Use Flash Attention from the Kernels library (kernels-community/flash-attn2)")
     parser.add_argument("--use_kernels", action="store_true", default=True, help="Use layer kernels from the Kernels library (kernels-community/kernels). Default is True. Use --no_use_kernels to disable.")
     parser.add_argument("--no_use_kernels", action="store_false", dest="use_kernels", help="Do not use layer kernels from the Kernels library (kernels-community/kernels)")
